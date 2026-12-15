@@ -481,10 +481,18 @@ def managed_urls():
 
 
 def _validate(url, token, model):
-    # The model server requires a system message; a missing one returns 400
-    # "This request cannot be accepted." even for a good token. A text-only
-    # token answers 403 "This harness cannot access this operation." when
-    # `tools` is present, so only a 200 proves tool capability.
+    """Probe one key/model pair: "ok", "quota" or "no".
+
+    The model server requires a system message; a missing one returns 400
+    "This request cannot be accepted." even for a good token. A text-only
+    token answers 403 "This harness cannot access this operation." when
+    `tools` is present, so only a 200 proves tool capability.
+
+    "quota" is a separate answer from "no": the request authenticated and
+    matched the harness, then hit a daily Theos/rate limit. Treating that as
+    "this model does not work" would strip every quota-blocked model from the
+    clients' configs until the next probe.
+    """
     body = json.dumps({
         "model": model,
         "messages": [
@@ -504,15 +512,23 @@ def _validate(url, token, model):
     req.add_header("Content-Type", "application/json")
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.status == 200
-    except urllib.error.HTTPError:
-        return False
+            return "ok" if resp.status == 200 else "no"
+    except urllib.error.HTTPError as e:
+        try:
+            text = e.read().decode("utf-8", "replace").lower()
+        except Exception:
+            text = ""
+        if e.code in (403, 429) and any(w in text for w in (
+                "theos", "rate limit", "too many requests", "daily limit",
+                "quota", "try again at")):
+            return "quota"
+        return "no"
     except Exception:
-        return False
+        return "no"
 
 
 def _valid(url, token):
-    return _validate(url, token, VALIDATE_MODELS[0])
+    return _validate(url, token, VALIDATE_MODELS[0]) == "ok"
 
 
 def _is_transport(url, cache={}):
@@ -576,8 +592,12 @@ def _match(candidates, urls, pid, deadline=None, models=None):
                     continue
                 if deadline is not None and time.time() > deadline:
                     return None
-                if _validate(url, token, model):
-                    log("VALID key pid=%s url=%s model=%s" % (pid, url, model))
+                state = _validate(url, token, model)
+                # "quota" still proves the key authenticated and matched the
+                # harness; only the daily allowance is spent.
+                if state in ("ok", "quota"):
+                    log("VALID key pid=%s url=%s model=%s (%s)"
+                        % (pid, url, model, state))
                     return url, token, pid
                 _rejected[key] = time.time() + REJECT_TTL
     for key, expiry in list(_rejected.items()):
@@ -854,6 +874,7 @@ def _cached(max_age=TOKEN_TTL, models=None):
     if time.time() - _cache.get("validated", 0.0) <= max_age and _port_alive(_cache["url"]):
         return _cache["url"], _cache["token"], _cache["pid"]
     if _cache["url"] and any(_validate(_cache["url"], _cache["token"], m)
+                             in ("ok", "quota")
                              for m in (models or VALIDATE_MODELS)):
         _cache["validated"] = time.time()
         return _cache["url"], _cache["token"], _cache["pid"]
@@ -930,10 +951,20 @@ def capable_models():
         return _cap["models"], "cached"
     ids = catalog_models()
     with _cap_lock:
-        got = []
+        got, quota = [], []
         for model in ids:
-            if _validate(url, token, model):
+            state = _validate(url, token, model)
+            if state == "ok":
                 got.append(model)
+            elif state == "quota":
+                # Listed, because the key can call it; the allowance is just
+                # spent right now. Dropping it would hide the model from every
+                # client until the next probe.
+                got.append(model)
+                quota.append(model)
+        if quota:
+            log("capability: %d/%d answered, %d quota-blocked"
+                % (len(got) - len(quota), len(ids), len(quota)))
         _cap.update(token=token, models=got, ts=time.time())
     changed = got != _cap.get("written")
     _cap["written"] = got
