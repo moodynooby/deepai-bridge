@@ -4,6 +4,14 @@ Local OpenAI-compatible access to the DeepAI Code app's model transport. Clients
 (opencode, Hermes, scripts) point at `http://127.0.0.1:8799/v1` or
 `http://127.0.0.1:8798/v1` and never see the app, its tokens, or its ports.
 
+```
+client ──► 8798 / 8799 ──► keyd.resolve() ──► DeepAI Code loopback model server
+                              │
+                              └─ owns the app: spawn under capkey.so, warm one
+                                 turn, capture the Authorization header, validate,
+                                 close when idle
+```
+
 Code lives here (`~/Projects/deepai-bridge`, symlinked as
 `~/.local/share/deepai-token-watcher` for older references). Runtime evidence
 stays in `~/.cache/deepai-transport/`.
