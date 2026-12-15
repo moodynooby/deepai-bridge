@@ -229,6 +229,39 @@ def x11_window():
     return x, hit
 
 
+def _active_window_id():
+    try:
+        out = subprocess.run(["xprop", "-root", "_NET_ACTIVE_WINDOW"],
+                             capture_output=True, text=True, timeout=5).stdout
+        m = re.search(r"0x[0-9a-fA-F]+", out)
+        return int(m.group(0), 16) if m else None
+    except Exception:
+        return None
+
+
+def _verify_focus(x, wid, pid=None):
+    """Focus the DeepAI window and prove it is the active window.
+
+    Warmup text must only ever land in DeepAI Code — never in whatever
+    app happens to be focused (OpenCode, a terminal, another account).
+    Refuses (types nothing) unless _NET_ACTIVE_WINDOW == wid.
+    """
+    x.focus(wid, pid)
+    for _ in range(20):
+        if _active_window_id() == wid:
+            return
+        time.sleep(0.1)
+    raise SystemExit(
+        "refused: active window is not DeepAI Code window %s (pid %s); "
+        "not typing" % (hex(wid), pid or os.environ.get("DEEPAI_WINDOW_PID")))
+
+
+def _assert_active(wid):
+    if _active_window_id() != wid:
+        raise SystemExit(
+            "refused: focus left DeepAI Code window %s before typing" % hex(wid))
+
+
 def x11_drive(cmd, arg=None):
     x, (wid, wx, wy, ww, wh) = x11_window()
     if cmd == "targets":
@@ -236,15 +269,17 @@ def x11_drive(cmd, arg=None):
                           "pid": os.environ.get("DEEPAI_WINDOW_PID")}))
         return
     if cmd == "esc":
-        x.focus(wid)
+        _verify_focus(x, wid)
         x.key(0xFF1B)
         print("escaped")
         return
     if cmd == "send":
-        x.focus(wid)
+        _verify_focus(x, wid)
         # Activate the composer: click the composer area near the bottom.
         x.click(wx + ww // 2, wy + wh - 90)
+        _assert_active(wid)
         x.type(arg)
+        _assert_active(wid)
         x.send(arg)
         print("sent:", (arg or "")[:80])
         return

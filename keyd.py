@@ -243,6 +243,7 @@ def _init_accounts():
 
 
 _AESGCM = None
+_warmup_lock = threading.Lock()
 
 
 def _refresh_identity(acc):
@@ -362,6 +363,8 @@ def quota_mark(account_id, model, message=""):
     log("quota account=%s model=%s until=%s msg=%s"
         % (account_id, key, time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(until)),
            (message or "")[:160]))
+    if acc is not None:
+        _stop_account_app(acc, "empty (quota)")
 
 
 def quota_clear(account_id, model=None):
@@ -431,6 +434,8 @@ def overload_mark(account_id, model, message=""):
         acc.overload_hits += 1
     log("overload account=%s model=%s cooldown=%ds msg=%s"
         % (account_id, key, OVERLOAD_SECONDS, (message or "")[:160]))
+    if acc is not None:
+        _stop_account_app(acc, "empty (overloaded)")
 
 
 def overload_clear(account_id, model=None):
@@ -710,11 +715,78 @@ def _busy(acc, samples, window=60.0, min_ticks_per_s=2):
     return span > 0 and (samples[-1][1] - samples[0][1]) > span * min_ticks_per_s
 
 
+def _stop_account_app(acc, reason):
+    """SIGTERM an account's app (spawned process group and/or adopted roots).
+
+    Deferred while a request is in flight — idle_monitor retries later.
+    No blocking wait: reap()/idle_monitor collect the exit.
+    """
+    if acc.act["inflight"]:
+        log("[%s] stop (%s) deferred: request in flight" % (acc.id, reason))
+        return False
+    proc = acc.app.get("proc")
+    roots = app_running_pids(acc.id)
+    if proc is None and not roots:
+        return False
+    stopped = False
+    if proc is not None and proc.poll() is None:
+        log("[%s] stopping app pid=%s (%s)" % (acc.id, proc.pid, reason))
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            stopped = True
+        except Exception as e:
+            log("[%s] stop failed: %s" % (acc.id, e))
+    for pid in roots:
+        if proc is not None and pid == proc.pid:
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            stopped = True
+        except Exception:
+            pass
+    if stopped:
+        log("[%s] stopping adopted app roots=%s (%s)" % (acc.id, roots, reason))
+        acc.app["proc"] = None
+        acc.cache.update(token=None, url=None, pid=None)
+    return stopped
+
+
+def _cleanup_files():
+    """Hourly sweep: stale KWin activate scripts + oversized logs."""
+    removed = 0
+    try:
+        for p in glob.glob(os.path.join(CACHE, "accounts", "activate-*.js")):
+            if time.time() - os.path.getmtime(p) > 86400:
+                os.remove(p)
+                removed += 1
+    except Exception:
+        pass
+    seen = set()
+    for acc in ACCOUNTS.values():
+        for p, limit in ((acc.app_log, 4 << 20), (acc.cap_log, 8 << 20)):
+            if p in seen:
+                continue
+            seen.add(p)
+            try:
+                if os.path.getsize(p) > limit:
+                    os.replace(p, p + ".1")
+                    removed += 1
+            except Exception:
+                pass
+    if removed:
+        log("cleanup removed/rotated %d files" % removed)
+    return removed
+
+
 def idle_monitor():
     samples = {}
+    last_cleanup = 0.0
     while True:
         time.sleep(15)
         reap()
+        if time.time() - last_cleanup > 3600:
+            last_cleanup = time.time()
+            _cleanup_files()
         for acc in list(ACCOUNTS.values()):
             proc = acc.app.get("proc")
             if proc is not None and proc.poll() is not None:
@@ -724,12 +796,20 @@ def idle_monitor():
                 acc.app["proc"] = None
                 acc.cache.update(token=None, url=None, pid=None)
                 continue
-            if proc is None:
+            roots = app_running_pids(acc.id) if proc is None else []
+            if proc is None and not roots:
                 continue
             if acc.act["inflight"] or time.time() - acc.act["last_touch"] < IDLE_SECONDS:
                 continue
             s = samples.setdefault(acc.id, [])
             if _busy(acc, s):
+                continue
+            if proc is None:
+                # Adopted/orphaned app (e.g. keyd restarted): idle-close
+                # it too instead of leaving it running forever.
+                log("[%s] idle %ds, stopping adopted app roots=%s"
+                    % (acc.id, int(time.time() - acc.act["last_touch"]), roots))
+                _stop_account_app(acc, "idle adopted")
                 continue
             log("[%s] idle %ds, stopping app pid=%s"
                 % (acc.id, int(time.time() - acc.act["last_touch"]), proc.pid))
@@ -1111,6 +1191,10 @@ def _warmup(acc, deadline, force=False):
     if not os.path.exists(_cdp):
         log("[%s] warmup unavailable: %s missing" % (acc.id, _cdp))
         return False
+    # X11 warmup types into the focused window: only one account may
+    # warm up at a time, or focus fights leak text into other apps.
+    if not _warmup_lock.acquire(blocking=False):
+        return False
     acc.warm["busy"], acc.warm["ts"] = True, time.time()
     try:
         began = time.time()
@@ -1129,8 +1213,12 @@ def _warmup(acc, deadline, force=False):
             env = _cdp_env(acc)
             env["DEEPAI_SEND_POS"] = mode
             try:
-                subprocess.run([sys.executable, _cdp, "send", WARMUP_TEXT],
-                               capture_output=True, timeout=30, env=env)
+                r = subprocess.run([sys.executable, _cdp, "send", WARMUP_TEXT],
+                                   capture_output=True, timeout=30, env=env)
+                if r.returncode != 0:
+                    log("[%s] warmup send failed rc=%s: %s"
+                        % (acc.id, r.returncode,
+                           (r.stderr or r.stdout).decode("utf-8", "replace").strip()[:200]))
             except Exception as e:
                 log("[%s] warmup failed: %s" % (acc.id, e))
                 continue
@@ -1145,6 +1233,7 @@ def _warmup(acc, deadline, force=False):
         log("[%s] warmup produced no harness" % acc.id)
     finally:
         acc.warm["busy"] = False
+        _warmup_lock.release()
     return False
 
 
