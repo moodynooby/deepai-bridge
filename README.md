@@ -105,3 +105,9 @@ Idle close: the app keyd started is SIGTERMed after `DEEPAI_IDLE_SECONDS`
   every 5 minutes if the app updater replaces it.
 - A token is valid for one `(url, token, model)` triple, not for a model name;
   rejected-token caches carry all three.
+
+## Why it looks like this
+
+`docs/incidents.md` — the crash loop, the X cookie rotation, the "GPU process
+isn't usable" misdiagnosis, and the two distinct 403s, each with the rule it
+produced.
