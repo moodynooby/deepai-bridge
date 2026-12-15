@@ -2,11 +2,11 @@
 Type=Application
 Version=1.0
 Name=DeepAI Accounts
-GenericName=DeepAI bridge accounts TUI
-Comment=Manage DeepAI Code accounts: launch/pin accounts (tokens stay in keyd, no model calls)
+GenericName=DeepAI bridge accounts
+Comment=Manage DeepAI accounts: usage/credits, OAuth login, launch app, restart bridge
 Exec=/home/manasd/.local/bin/deepai-accounts
-Icon=deepai-code
-Terminal=true
+Icon=deepai-accounts
+Terminal=false
 Categories=Utility;
-Keywords=deepai;accounts;tui;
+Keywords=deepai;accounts;bridge;gui;
 StartupNotify=false
