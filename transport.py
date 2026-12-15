@@ -175,7 +175,8 @@ def _port_alive(url):
 KEYD_URL = "http://127.0.0.1:8797/token"
 KEYD_QUOTA = "http://127.0.0.1:8797/quota"
 KEYD_OVERLOAD = "http://127.0.0.1:8797/overload"
-WAIT = 300
+# Below opencode-auto-resume's 180s chunk timeout (see proxy.py).
+WAIT = int(os.environ.get("DEEPAI_KEYD_WAIT", "120"))
 QUOTA_WORDS = ("theos", "rate limit", "too many requests", "daily limit",
                "quota", "try again at")
 OVERLOAD_WORDS = ("overload", "heavy load", "at capacity", "no capacity",

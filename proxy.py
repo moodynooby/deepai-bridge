@@ -9,6 +9,7 @@ one stable base URL: http://127.0.0.1:8798/v1
 import http.client
 import http.server
 import json
+import os
 import time
 import urllib.parse
 import urllib.request
@@ -19,7 +20,10 @@ KEYD_OVERLOAD = "http://127.0.0.1:8797/overload"
 BRIDGE = "http://127.0.0.1:8799"
 LISTEN = ("127.0.0.1", 8798)
 TIMEOUT = 900
-WAIT = 300
+# Below opencode-auto-resume's 180s chunk timeout: waiting silently for a
+# cold capture longer than that makes the client abort+resume, duplicating
+# capture loops. Fail over to the next account instead.
+WAIT = int(os.environ.get("DEEPAI_KEYD_WAIT", "120"))
 QUOTA_WORDS = ("theos", "rate limit", "too many requests", "daily limit",
                "quota", "try again at")
 OVERLOAD_WORDS = ("overload", "heavy load", "at capacity", "no capacity",

@@ -1188,6 +1188,13 @@ def _warmup(acc, deadline, force=False):
         return False
     if _harness_pids(acc) and not force:
         return True
+    # One warmup prompt per app pid per minute: repeated ensures (client
+    # retries) otherwise spam the DeepAI thread with OK turns.
+    roots = app_running_pids(acc.id)
+    main_pid = roots[0] if roots else None
+    if (not force and main_pid and acc.warm.get("pid") == main_pid
+            and time.time() - acc.warm.get("ts", 0) < 60):
+        return False
     if not os.path.exists(_cdp):
         log("[%s] warmup unavailable: %s missing" % (acc.id, _cdp))
         return False
@@ -1196,6 +1203,7 @@ def _warmup(acc, deadline, force=False):
     if not _warmup_lock.acquire(blocking=False):
         return False
     acc.warm["busy"], acc.warm["ts"] = True, time.time()
+    acc.warm["pid"] = main_pid
     try:
         began = time.time()
         before = set(_harness_pids(acc))
@@ -1218,7 +1226,7 @@ def _warmup(acc, deadline, force=False):
                 if r.returncode != 0:
                     log("[%s] warmup send failed rc=%s: %s"
                         % (acc.id, r.returncode,
-                           (r.stderr or r.stdout).decode("utf-8", "replace").strip()[:200]))
+                           (r.stderr or r.stdout).decode("utf-8", "replace").strip()[-300:]))
             except Exception as e:
                 log("[%s] warmup failed: %s" % (acc.id, e))
                 continue
@@ -1253,7 +1261,28 @@ def _store(acc, hit):
         log("[%s] state write failed: %s" % (acc.id, e))
 
 
+_ensure_locks = {}
+_ensure_locks_guard = threading.Lock()
+
+
+def _ensure_lock(account_id):
+    with _ensure_locks_guard:
+        return _ensure_locks.setdefault(account_id, threading.Lock())
+
+
 def ensure(acc, deadline, refresh=False, models=None):
+    # Single-flight per account: duplicate client retries (opencode
+    # auto-resume) must not run parallel capture loops/scans/probes.
+    lock = _ensure_lock(acc.id)
+    if not lock.acquire(timeout=max(0.0, deadline - time.time())):
+        return None
+    try:
+        return _ensure_inner(acc, deadline, refresh=refresh, models=models)
+    finally:
+        lock.release()
+
+
+def _ensure_inner(acc, deadline, refresh=False, models=None):
     began = time.time()
     hit = None if refresh else _cached(acc, models=models)
     if hit:

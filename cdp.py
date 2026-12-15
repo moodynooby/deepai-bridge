@@ -102,6 +102,7 @@ class X11:
         out = subprocess.run(["xwininfo", "-root", "-tree"],
                              capture_output=True, text=True, timeout=5).stdout
         ids = []
+        seen = set()
         for line in out.splitlines():
             if "org.deepai.code" not in line and '"DeepAI Code"' not in line:
                 continue
@@ -109,14 +110,14 @@ class X11:
             if not m:
                 continue
             wid = int(m.group(1), 16)
-            if wid in ids:
+            if wid in seen:
                 continue
+            seen.add(wid)
             prop = subprocess.run(
                 ["xprop", "-id", hex(wid), "_NET_WM_PID"],
                 capture_output=True, text=True, timeout=5).stdout
             pm = re.search(r"=\s*(\d+)", prop)
             if pm and int(pm.group(1)) == pid:
-                ids.append(wid)
                 geom = subprocess.run(
                     ["xwininfo", "-id", hex(wid)],
                     capture_output=True, text=True, timeout=5).stdout
@@ -124,8 +125,13 @@ class X11:
                 y = int(re.search(r"Absolute upper-left Y:\s+(-?\d+)", geom).group(1))
                 w = int(re.search(r"Width:\s+(\d+)", geom).group(1))
                 h = int(re.search(r"Height:\s+(\d+)", geom).group(1))
-                return wid, x, y, w, h
-        return ids[0] if ids else None
+                # Electron spawns tiny helper windows under the same pid;
+                # the real main window is the largest pid-matching one.
+                ids.append((wid, x, y, w, h, w * h))
+        if ids:
+            wid, x, y, w, h, _area = max(ids, key=lambda t: t[5])
+            return wid, x, y, w, h
+        return None
 
     def _kwin_activate(self, pid):
         """KWin is the only reliable way to raise/activate a window on this desktop."""
@@ -156,6 +162,9 @@ class X11:
             pid = os.environ.get("DEEPAI_WINDOW_PID")
         if pid and self._kwin_activate(int(pid)):
             return
+        self.ewmh_activate(wid)
+
+    def ewmh_activate(self, wid):
         root = self.x11.XDefaultRootWindow(self.dpy)
         atom = self.x11.XInternAtom(self.dpy, b"_NET_ACTIVE_WINDOW", False)
         # EWMH activation: KWin raises/deiconifies and gives this window focus.
@@ -247,6 +256,16 @@ def _verify_focus(x, wid, pid=None):
     Refuses (types nothing) unless _NET_ACTIVE_WINDOW == wid.
     """
     x.focus(wid, pid)
+    for _ in range(10):
+        if _active_window_id() == wid:
+            return
+        time.sleep(0.1)
+    # KWin-by-pid activation can silently miss (other desktop, helper
+    # window chosen): fall back to direct EWMH activation of this wid.
+    try:
+        x.ewmh_activate(wid)
+    except Exception:
+        pass
     for _ in range(20):
         if _active_window_id() == wid:
             return
@@ -275,8 +294,11 @@ def x11_drive(cmd, arg=None):
         return
     if cmd == "send":
         _verify_focus(x, wid)
-        # Activate the composer: click the composer area near the bottom.
-        x.click(wx + ww // 2, wy + wh - 90)
+        # Activate the composer: centered on the home/new-thread screen,
+        # near the bottom in an existing thread.
+        cy = (wy + wh // 2 if os.environ.get("DEEPAI_SEND_POS") == "center"
+              else wy + wh - 90)
+        x.click(wx + ww // 2, cy)
         _assert_active(wid)
         x.type(arg)
         _assert_active(wid)
