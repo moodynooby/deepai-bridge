@@ -4,8 +4,10 @@ Local OpenAI-compatible access to the DeepAI Code app's model transport. Clients
 (opencode, Hermes, scripts) point at `http://127.0.0.1:8799/v1` or
 `http://127.0.0.1:8798/v1` and never see the app, its tokens, or its ports.
 
-Code lives in `~/.local/share/deepai-token-watcher/`; this directory holds
-runtime evidence only.
+Code lives here (`~/Projects/deepai-bridge`, symlinked as
+`~/.local/share/deepai-token-watcher` for older references). Runtime evidence
+stays in `~/.cache/deepai-transport/`; `attic/` holds the retired memory-scan
+watcher, text-only probes and manual launchers they replaced.
 
 ## Units
 
