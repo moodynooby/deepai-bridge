@@ -14,19 +14,21 @@ import urllib.parse
 import urllib.request
 
 KEYD = "http://127.0.0.1:8797/token"
+KEYD_QUOTA = "http://127.0.0.1:8797/quota"
+KEYD_OVERLOAD = "http://127.0.0.1:8797/overload"
 BRIDGE = "http://127.0.0.1:8799"
 LISTEN = ("127.0.0.1", 8798)
 TIMEOUT = 900
+WAIT = 300
+QUOTA_WORDS = ("theos", "rate limit", "too many requests", "daily limit",
+               "quota", "try again at")
+OVERLOAD_WORDS = ("overload", "heavy load", "at capacity", "no capacity",
+                  "capacity exceeded", "servers are busy", "server is busy",
+                  "high demand", "temporarily unavailable", "try again later")
 
 
-def keyd_upstream(wait=0, refresh=False, model=None):
-    """Ask the key daemon for a validated tool-capable key.
-
-    wait>0 blocks while the daemon cold-starts the app, warms it up when idle
-    and captures a key; refresh>0 discards the cached one first. This is what
-    turns a first request after startup into a slow 200 instead of a silent
-    fall back to the tool-less bridge.
-    """
+def keyd_upstream(wait=0, refresh=False, model=None, exclude=None, account=None):
+    """Ask keyd for a validated tool-capable key from the account pool."""
     params = []
     if wait:
         params.append("wait=%d" % wait)
@@ -34,6 +36,10 @@ def keyd_upstream(wait=0, refresh=False, model=None):
         params.append("refresh=1")
     if model:
         params.append("model=" + urllib.parse.quote(model))
+    if exclude:
+        params.append("exclude=" + urllib.parse.quote(",".join(exclude)))
+    if account:
+        params.append("account=" + urllib.parse.quote(account))
     url = KEYD + ("?" + "&".join(params) if params else "")
     try:
         with urllib.request.urlopen(url, timeout=wait + 10 if wait else 2) as resp:
@@ -41,15 +47,66 @@ def keyd_upstream(wait=0, refresh=False, model=None):
     except Exception:
         return None
     url, token = state.get("url"), state.get("token")
-    return (url, token) if url and token else None
+    if not url or not token:
+        return None
+    return url, token, state.get("account") or "default"
 
 
-def tool_upstream(wait=0, refresh=False, model=None):
-    """keyd is the only source of a tool-capable key.
+def tool_upstream(wait=0, refresh=False, model=None, exclude=None, account=None):
+    """keyd is the only source of a tool-capable key."""
+    return keyd_upstream(wait, refresh, model, exclude, account)
 
-    tool_latest.json was written from the app's text-only capability, which
-    every request carrying tools 403s on, so it is never consulted."""
-    return keyd_upstream(wait, refresh, model)
+
+def is_overload(status, data):
+    if status in (503, 529):
+        return True
+    try:
+        text = (data or b"").decode("utf-8", "replace").lower()
+    except Exception:
+        text = ""
+    return any(w in text for w in OVERLOAD_WORDS)
+
+
+def mark_overload(account, model, data):
+    try:
+        msg = (data or b"").decode("utf-8", "replace")[:280]
+    except Exception:
+        msg = ""
+    body = json.dumps({"account": account, "model": model,
+                       "action": "mark", "message": msg}).encode()
+    req = urllib.request.Request(KEYD_OVERLOAD, data=body, method="POST")
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=5):
+            pass
+    except Exception:
+        pass
+
+
+def is_quota(status, data):
+    if status not in (403, 429):
+        return False
+    try:
+        text = (data or b"").decode("utf-8", "replace").lower()
+    except Exception:
+        text = ""
+    return any(w in text for w in QUOTA_WORDS)
+
+
+def mark_quota(account, model, data):
+    try:
+        msg = (data or b"").decode("utf-8", "replace")[:280]
+    except Exception:
+        msg = ""
+    body = json.dumps({"account": account, "model": model,
+                       "action": "mark", "message": msg}).encode()
+    req = urllib.request.Request(KEYD_QUOTA, data=body, method="POST")
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=5):
+            pass
+    except Exception:
+        pass
 
 
 def _agg_sse(raw):
@@ -171,6 +228,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             conn.close()
             raise
         ctype = resp.getheader("Content-Type") or "application/json"
+        if retry_auth and resp.status in (401, 403, 429, 500, 502, 503, 529):
+            data = resp.read()
+            conn.close()
+            return resp.status, ctype, data
         if aggregate:
             data = resp.read()
             conn.close()
@@ -179,10 +240,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 ctype = "application/json"
             self._write_raw(resp.status, ctype, data)
             return None, None, None
-        if retry_auth and resp.status in (401, 403):
-            data = resp.read()
-            conn.close()
-            return resp.status, ctype, data
         self.send_response(resp.status)
         self.send_header("Content-Type", ctype)
         self.send_header("Transfer-Encoding", "chunked")
@@ -208,56 +265,86 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _tool_forward(self, body, payload, want_stream):
+        model = payload.get("model")
+        exclude = []
+        last = None
+        refreshed = set()
+        for _ in range(32):
+            live = tool_upstream(wait=WAIT, model=model, exclude=exclude)
+            if not live:
+                break
+            url, token, account = live
+            try:
+                status, ctype, data = self._relay(
+                    url, token, body, retry_auth=True, aggregate=not want_stream)
+            except Exception as exc:
+                self._json(502, {
+                    "error": {
+                        "message": "DeepAI tool upstream failed: %s" % exc,
+                        "type": "deepai_tool_proxy_error",
+                    }
+                })
+                return
+            if not status:
+                return
+            if is_overload(status, data):
+                mark_overload(account, model, data)
+                exclude.append(account)
+                last = (status, ctype, data)
+                continue
+            if is_quota(status, data):
+                mark_quota(account, model, data)
+                exclude.append(account)
+                last = (status, ctype, data)
+                continue
+            if status in (401, 403) and account not in refreshed:
+                refreshed.add(account)
+                fresh = tool_upstream(wait=WAIT, refresh=True, model=model,
+                                      account=account)
+                if fresh:
+                    try:
+                        status, ctype, data = self._relay(
+                            fresh[0], fresh[1], body, retry_auth=True,
+                            aggregate=not want_stream)
+                    except Exception as exc:
+                        self._json(502, {
+                            "error": {
+                                "message": "DeepAI tool upstream failed after key refresh: %s" % exc,
+                                "type": "deepai_tool_proxy_error",
+                            }
+                        })
+                        return
+                    if not status:
+                        return
+                    if is_overload(status, data):
+                        mark_overload(account, model, data)
+                        exclude.append(account)
+                        last = (status, ctype, data)
+                        continue
+                    if is_quota(status, data):
+                        mark_quota(account, model, data)
+                        exclude.append(account)
+                        last = (status, ctype, data)
+                        continue
+            self._write_raw(status, ctype, data)
+            return
+        if last:
+            self._write_raw(last[0], last[1], last[2])
+            return
+        self._json(503, {
+            "error": {
+                "message": ("no tool-capable DeepAI key for model %s (all accounts "
+                            "are quota-blocked or unavailable)" % model),
+                "type": "deepai_tool_key_unavailable",
+            }
+        })
+
     def _forward(self, body):
         payload = self._payload(body)
         want_stream = bool(payload.get("stream"))
         if body is not None and self._has_tools(body):
-            live = tool_upstream(wait=90, model=payload.get("model"))
-            if live:
-                url, token = live
-                try:
-                    status, ctype, data = self._relay(url, token, body, retry_auth=True,
-                                                      aggregate=not want_stream)
-                except Exception as exc:
-                    self._json(502, {
-                        "error": {
-                            "message": "DeepAI tool upstream failed: %s" % exc,
-                            "type": "deepai_tool_proxy_error",
-                        }
-                    })
-                    return
-                # A rotated token is the common failure: the app mints a new
-                # one per session, so a stale cache is a 401/403, not an outage.
-                if status:
-                    fresh = tool_upstream(wait=60, refresh=True,
-                                          model=self._payload(body).get("model"))
-                    if fresh:
-                        try:
-                            status, ctype, data = self._relay(fresh[0], fresh[1], body,
-                                                              aggregate=not want_stream)
-                        except Exception as exc:
-                            self._json(502, {
-                                "error": {
-                                    "message": "DeepAI tool upstream failed after key refresh: %s" % exc,
-                                    "type": "deepai_tool_proxy_error",
-                                }
-                            })
-                            return
-                    if status:
-                        self._write_raw(status, ctype, data)
-                    return
-                return
-        if body is not None and self._has_tools(body):
-            # No tool-capable key: fail honestly. Forwarding to the plain
-            # bridge here would silently downgrade to the text-only token.
-            self._json(503, {
-                "error": {
-                    "message": ("no tool-capable DeepAI key for model %s (the app "
-                                "mints one per turn; send one message in DeepAI Code "
-                                "with this model selected)" % payload.get("model")),
-                    "type": "deepai_tool_key_unavailable",
-                }
-            })
+            self._tool_forward(body, payload, want_stream)
             return
         try:
             self._relay(BRIDGE, None, body, aggregate=not want_stream)

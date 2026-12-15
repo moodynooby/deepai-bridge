@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include <string.h>
+#include <stdlib.h>
 #include <fcntl.h>
 #include <ctype.h>
 #include <time.h>
@@ -15,6 +16,11 @@ static ssize_t (*real_send)(int, const void *, size_t, int);
 
 #define LOG "/home/manasd/.cache/deepai-transport/captured_keys.log"
 #define MAXTOK 256
+
+static const char *log_path(void) {
+    const char *p = getenv("DEEPAI_CAPKEY_LOG");
+    return (p && *p) ? p : LOG;
+}
 
 static char last[MAXTOK];
 
@@ -33,7 +39,7 @@ static void scan(const char *buf, size_t n) {
             memcpy(tok, t, len);
             tok[len] = 0;
             if (strcmp(tok, last) != 0) {
-                int fd = open(LOG, O_WRONLY | O_CREAT | O_APPEND, 0600);
+                int fd = open(log_path(), O_WRONLY | O_CREAT | O_APPEND, 0600);
                 if (fd >= 0) {
                     char line[MAXTOK + 64];
                     int k = snprintf(line, sizeof line, "%ld %s\n", (long)time(NULL), tok);

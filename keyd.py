@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 """keyd - starts the DeepAI Code app on demand and discovers its tool key.
 
-DeepAI Code hands the real capability token to its agent over a private pipe,
-so the environment only ever holds decoys. On request this daemon starts the
-app as its own child (making every agent process a descendant), extracts
-candidate tokens from their memory and validates them against the model server
-with a tool-bearing request. An app the user started themselves is used as-is,
-never killed. When no request has arrived for DEEPAI_IDLE_SECONDS and its
-process tree is idle, the app we started is shut down again.
+Each account gets its own isolated Electron profile (DEEPAI_CODE_HOME +
+--user-data-dir) and its own on-demand app instance. Only the account selected
+for a request is started; quota failures are recorded per account+model and the
+next account is used on the following attempt.
 
 Endpoints (127.0.0.1:8797):
-  GET /health        -> {"ok":bool,"app_pid":int|null,"idle":int}
-  GET /token[?wait=N] -> {"url":...,"token":...,"pid":...} or 404
-                         (wait=N blocks up to N seconds while it starts the app)
+  GET  /health        -> {"ok":bool,"app_pid":int|null,"idle":int}
+  GET  /accounts      -> per-account status and active quota marks
+  GET  /token[?wait=N&model=ID&exclude=a1,a2&account=a1&refresh=1]
+  GET  /launch[?account=ID]
+  POST /quota         -> {"account","model","action":"mark"|"clear","message"}
+  POST /overload      -> same body; account marked empty >=24h (heavy load)
+  GET  /models        -> catalog models usable by at least one live account
+  GET  /accounts      -> status; TUI: deepai-accounts
 """
 import ctypes
+import datetime
 import glob
+import hashlib
 import json
 import os
 import re
@@ -32,13 +36,19 @@ from urllib.parse import urlsplit, parse_qs
 
 HOME = os.path.expanduser("~")
 CACHE = os.path.join(HOME, ".cache/deepai-transport")
-STATE = os.path.join(CACHE, "keyd_state.json")
 LOG = os.path.join(CACHE, "keyd.log")
-APP_LOG = os.path.join(CACHE, "app.log")
-MANAGED_CONFIGS = [
-    os.path.join(HOME, ".deepai-code/userdata/deepai/opencode/opencode.json"),
-    os.path.join(HOME, "Applications/DeepAI Code.home/.deepai-code/userdata/deepai/opencode/opencode.json"),
-]
+ACCOUNTS_DIR = os.path.expanduser(
+    os.environ.get("DEEPAI_ACCOUNTS_DIR", "~/.local/share/deepai-accounts"))
+REGISTRY = os.path.join(CACHE, "accounts.json")
+QUOTA_FILE = os.path.join(CACHE, "quota.json")
+OVERLOAD_FILE = os.path.join(CACHE, "overload.json")
+OVERLOAD_SECONDS = int(os.environ.get("DEEPAI_OVERLOAD_SECONDS", "86400"))
+QUOTA_MIN_SECONDS = int(os.environ.get("DEEPAI_QUOTA_MIN_SECONDS", "86400"))
+OVERLOAD_WORDS = ("overload", "heavy load", "at capacity", "no capacity",
+                  "capacity exceeded", "servers are busy", "server is busy",
+                  "high demand", "temporarily unavailable", "try again later")
+LEGACY_HOME = os.path.join(HOME, ".deepai-code")
+LEGACY_ELECTRON = os.path.join(HOME, ".config/deepai-code-v2")
 APP_CANDIDATES = [
     os.environ.get("DEEPAI_APP_BIN", ""),
     "/opt/DeepAI Code/deepai-code",
@@ -49,26 +59,34 @@ UNAVAILABLE_MODELS = {"gpt-6.2-astra"}
 IDLE_SECONDS = int(os.environ.get("DEEPAI_IDLE_SECONDS", "600"))
 MAX_WAIT = 300
 HEX64 = re.compile(rb"(?<![0-9a-fA-F])[0-9a-f]{64}(?![0-9a-fA-F])")
-# A live capability token sits next to the header it is sent in, which is far
-# better signal than any bare hex string. Both encodings: JS one-byte strings
-# are plain ASCII, two-byte strings have a NUL after every character.
 BEARER = re.compile(rb"Bearer ([A-Za-z0-9._~+/=-]{16,200})")
 BEARER16 = re.compile(rb"(?:B\x00e\x00a\x00r\x00e\x00r\x00 \x00)((?:[A-Za-z0-9._~+/=-]\x00){16,200})")
 CHUNK = 1 << 20
+ACCOUNT_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
-_lock = threading.Lock()
-_scan = {"running": False}
-_scan_lock = threading.Lock()
 _spawn_lock = threading.Lock()
 _cap_lock = threading.Lock()
+_registry_lock = threading.Lock()
+_quota_lock = threading.Lock()
 _cdp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cdp.py")
-_warm = {"ts": 0.0, "busy": False}
 WARMUP = os.environ.get("DEEPAI_WARMUP", "1") != "0"
 ADOPT_FOREIGN = os.environ.get("DEEPAI_ADOPT_FOREIGN", "1") != "0"
 WARMUP_TEXT = os.environ.get("DEEPAI_WARMUP_TEXT", "Reply with one word: OK")
 TOKEN_TTL = int(os.environ.get("DEEPAI_TOKEN_TTL", "45"))
-_app = {"proc": None, "bin": None, "started": 0.0}
-_cache = {"token": None, "url": None, "pid": None, "ts": 0.0}
+GLOBAL_INSTANCE = os.environ.get("DEEPAI_GLOBAL_INSTANCE", "deepai")
+GLOBAL_MODEL = os.environ.get("DEEPAI_GLOBAL_MODEL", "deepai/gpt-6-luna")
+MANAGED_LEGACY = [
+    os.path.join(HOME, ".deepai-code/userdata/deepai/opencode/opencode.json"),
+    os.path.join(HOME, "Applications/DeepAI Code.home/.deepai-code/userdata/deepai/opencode/opencode.json"),
+]
+CAP_TTL = int(os.environ.get("DEEPAI_SCOPE_TTL", "600"))
+_preferred = [None]
+
+
+ACCOUNTS = {}
+_quota = {}
+_overload = {}
+_cap_union = {"written": None}
 
 _libc = ctypes.CDLL("libc.so.6", use_errno=True)
 _libc.process_vm_readv.restype = ctypes.c_ssize_t
@@ -89,6 +107,401 @@ def log(msg):
         pass
 
 
+# ---------------------------------------------------------------- accounts
+
+class Account:
+    def __init__(self, account_id, cdp_port):
+        self.id = account_id
+        self.cdp_port = int(cdp_port)
+        if account_id == "default":
+            self.home = LEGACY_HOME
+            self.electron = LEGACY_ELECTRON
+            self.cache_dir = CACHE
+        else:
+            base = os.path.join(ACCOUNTS_DIR, account_id)
+            self.home = os.path.join(base, "home")
+            self.electron = os.path.join(base, "electron")
+            self.cache_dir = os.path.join(CACHE, "accounts", account_id)
+        self.state_path = os.path.join(self.cache_dir, "keyd_state.json")
+        self.app_log = os.path.join(self.cache_dir, "app.log")
+        self.cap_log = os.path.join(self.cache_dir, "captured_keys.log")
+        self.capable_path = os.path.join(CACHE, "capable.json")
+        self.app = {"proc": None, "bin": None, "started": 0.0}
+        self.cache = {"token": None, "url": None, "pid": None, "ts": 0.0,
+                      "validated": 0.0}
+        self.warm = {"ts": 0.0, "busy": False}
+        self.act = {"inflight": 0, "last_touch": time.time()}
+        self.scan = {"running": False}
+        self.cap = {"token": None, "models": None, "ts": 0.0}
+        self.last_error = None
+        self.last_used = 0.0
+        self.quota_hits = 0
+        self.overload_hits = 0
+        self.username = None
+        self._identity_mtime = 0.0
+
+    def ensure_dirs(self):
+        for d in (self.home, self.electron, self.cache_dir):
+            os.makedirs(d, exist_ok=True)
+
+
+def _valid_account_id(account_id):
+    return bool(account_id and ACCOUNT_ID.match(account_id))
+
+
+def _save_registry():
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        order = [a for a in ACCOUNTS if a != "default"]
+        ports = {a: acc.cdp_port for a, acc in ACCOUNTS.items() if a != "default"}
+        tmp = REGISTRY + ".tmp"
+        data = {"order": order, "cdp_ports": ports,
+                "usernames": {a: acc.username for a, acc in ACCOUNTS.items()
+                              if acc.username}}
+        if _preferred[0]:
+            data["preferred"] = _preferred[0]
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, REGISTRY)
+    except Exception as e:
+        log("registry write failed: %s" % e)
+
+
+def set_preferred(account_id):
+    _preferred[0] = account_id if account_id in ACCOUNTS else None
+    _save_registry()
+    log("preferred account=%s" % (_preferred[0] or "(none)"))
+    return _preferred[0]
+
+
+def _next_cdp_port():
+    used = {acc.cdp_port for acc in ACCOUNTS.values()} | {9222}
+    port = 9230
+    while port in used:
+        port += 1
+    return port
+
+
+def add_account(account_id):
+    """Register an account profile (and create its isolated dirs)."""
+    if not _valid_account_id(account_id):
+        raise ValueError("account id must match [a-z0-9][a-z0-9_-]{0,31}")
+    with _registry_lock:
+        if account_id in ACCOUNTS:
+            return ACCOUNTS[account_id]
+        acc = Account(account_id, _next_cdp_port())
+        acc.ensure_dirs()
+        ACCOUNTS[account_id] = acc
+        _save_registry()
+        log("added account %s home=%s cdp=%d"
+            % (account_id, acc.home, acc.cdp_port))
+        return acc
+
+
+def _init_accounts():
+    os.makedirs(CACHE, exist_ok=True)
+    order, ports, usernames = [], {}, {}
+    _preferred[0] = None
+    try:
+        with open(REGISTRY) as f:
+            cfg = json.load(f)
+        order = [a for a in cfg.get("order", []) if _valid_account_id(a) and a != "default"]
+        ports = cfg.get("cdp_ports") or {}
+        usernames = cfg.get("usernames") or {}
+        pref = cfg.get("preferred")
+        if pref in ("default",) or _valid_account_id(pref):
+            _preferred[0] = pref
+    except Exception:
+        pass
+    present = []
+    try:
+        present = sorted(d for d in os.listdir(ACCOUNTS_DIR)
+                         if _valid_account_id(d) and os.path.isdir(os.path.join(ACCOUNTS_DIR, d)))
+    except Exception:
+        pass
+    for a in present:
+        if a != "default" and a not in order:
+            order.append(a)
+    ACC_REG = Account("default", 9222)
+    ACCOUNTS["default"] = ACC_REG
+    used = {9222}
+    for aid in order:
+        port = ports.get(aid)
+        if not isinstance(port, int) or port in used:
+            port = 9230
+            while port in used:
+                port += 1
+        used.add(port)
+        ACCOUNTS[aid] = Account(aid, port)
+    for aid, acc in ACCOUNTS.items():
+        saved = usernames.get(aid)
+        if isinstance(saved, str) and saved:
+            acc.username = saved
+    for acc in ACCOUNTS.values():
+        _refresh_identity(acc)
+    _save_registry()
+
+
+_AESGCM = None
+
+
+def _refresh_identity(acc):
+    """Username from the account's DAS1 secret (fixed-key AES-256-GCM,
+    see app secretSeal). Whitelist: username only — never apiKey/token.
+    Persisted permanently in the registry (accounts.json usernames);
+    a stored name survives later decrypt failures (DAS2/DAS3, rotation)."""
+    global _AESGCM
+    path = os.path.join(acc.home, "userdata", "secrets", "deepai-account.bin")
+    try:
+        mtime = os.stat(path).st_mtime
+    except Exception:
+        return acc.username
+    if mtime == acc._identity_mtime:
+        return acc.username
+    acc._identity_mtime = mtime
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        if len(data) < 32 or data[:4] != b"DAS1":
+            return acc.username
+        if _AESGCM is None:
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            _AESGCM = AESGCM
+        key = hashlib.sha256(b"deepai-code saved secret v1").digest()
+        pt = _AESGCM(key).decrypt(data[4:16], data[32:] + data[16:32], None)
+        username = json.loads(pt).get("username")
+        if isinstance(username, str) and username and username != acc.username:
+            acc.username = username
+            log("[%s] username=%s (saved permanently)" % (acc.id, username))
+            _save_registry()
+    except Exception:
+        pass
+    return acc.username
+
+
+def _quota_load():
+    try:
+        with open(QUOTA_FILE) as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            _quota.clear()
+            _quota.update(data)
+    except Exception:
+        pass
+
+
+def _quota_save():
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        tmp = QUOTA_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(_quota, f, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, QUOTA_FILE)
+    except Exception as e:
+        log("quota write failed: %s" % e)
+
+
+def _quota_reset(message, now):
+    text = message or ""
+    m = re.search(
+        r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)",
+        text)
+    if m:
+        raw = m.group(1).replace("Z", "+00:00")
+        try:
+            dt = datetime.datetime.fromisoformat(raw.replace(" ", "T"))
+            if dt.tzinfo is None:
+                dt = dt.astimezone()
+            ts = dt.timestamp()
+            if ts > now:
+                return ts + 5
+        except Exception:
+            pass
+    m = re.search(
+        r"(?:try again at|resets? at|available at|until)\s+"
+        r"(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([ap]m)?",
+        text, re.I)
+    if m:
+        try:
+            hour, minute = int(m.group(1)), int(m.group(2))
+            sec = int(m.group(3) or 0)
+            ampm = (m.group(4) or "").lower()
+            if ampm == "pm" and hour < 12:
+                hour += 12
+            elif ampm == "am" and hour == 12:
+                hour = 0
+            if 0 <= hour < 24 and 0 <= minute < 60:
+                local = datetime.datetime.now().astimezone()
+                target = local.replace(hour=hour, minute=minute, second=sec,
+                                       microsecond=0)
+                if target.timestamp() <= now:
+                    target += datetime.timedelta(days=1)
+                return target.timestamp() + 5
+        except Exception:
+            pass
+    local = datetime.datetime.now().astimezone()
+    nxt = local.replace(hour=0, minute=0, second=0, microsecond=0) + datetime.timedelta(days=1)
+    return nxt.timestamp() + 60
+
+
+def quota_mark(account_id, model, message=""):
+    now = time.time()
+    # Account is empty (Theos spent): bench the whole account for at least
+    # QUOTA_MIN_SECONDS, longer only if upstream names a later reset.
+    until = max(_quota_reset(message, now), now + QUOTA_MIN_SECONDS)
+    key = "*"
+    with _quota_lock:
+        _quota.setdefault(account_id, {})[key] = {
+            "until": until, "at": now, "message": (message or "")[:300]}
+        _quota_save()
+    acc = ACCOUNTS.get(account_id)
+    if acc is not None:
+        acc.last_error = "quota: %s" % (message or "")[:200]
+        acc.quota_hits += 1
+    log("quota account=%s model=%s until=%s msg=%s"
+        % (account_id, key, time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(until)),
+           (message or "")[:160]))
+
+
+def quota_clear(account_id, model=None):
+    with _quota_lock:
+        if model is None:
+            _quota.pop(account_id, None)
+        else:
+            _quota.get(account_id, {}).pop(model or "*", None)
+            _quota.get(account_id, {}).pop("*", None)  # whole-account mark
+            if not _quota.get(account_id):
+                _quota.pop(account_id, None)
+        _quota_save()
+    acc = ACCOUNTS.get(account_id)
+    if acc is not None and (acc.last_error or "").startswith("quota:"):
+        acc.last_error = None
+
+
+def _quota_entries(account_id, model=None, now=None):
+    now = time.time() if now is None else now
+    with _quota_lock:
+        data = _quota.get(account_id, {})
+        keys = [k for k in data if (model is None or k in (model, "*"))]
+        return {k: dict(data[k]) for k in keys
+                if isinstance(data.get(k), dict) and data[k].get("until", 0) > now}
+
+
+def quota_active(account_id, model=None, now=None):
+    return bool(_quota_entries(account_id, model, now))
+
+
+def _overload_load():
+    try:
+        with open(OVERLOAD_FILE) as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            _overload.clear()
+            _overload.update(data)
+    except Exception:
+        pass
+
+
+def _overload_save():
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        tmp = OVERLOAD_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(_overload, f, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, OVERLOAD_FILE)
+    except Exception as e:
+        log("overload write failed: %s" % e)
+
+
+def overload_mark(account_id, model, message=""):
+    now = time.time()
+    until = now + OVERLOAD_SECONDS
+    # "Models are under heavy load" is account-wide capacity: bench the
+    # whole account (all models) as empty for the cooldown.
+    key = "*"
+    with _quota_lock:
+        _overload.setdefault(account_id, {})[key] = {
+            "until": until, "at": now, "message": (message or "")[:300]}
+        _overload_save()
+    acc = ACCOUNTS.get(account_id)
+    if acc is not None:
+        acc.last_error = "overloaded: %s" % (message or "")[:200]
+        acc.overload_hits += 1
+    log("overload account=%s model=%s cooldown=%ds msg=%s"
+        % (account_id, key, OVERLOAD_SECONDS, (message or "")[:160]))
+
+
+def overload_clear(account_id, model=None):
+    with _quota_lock:
+        if model is None:
+            _overload.pop(account_id, None)
+        else:
+            _overload.get(account_id, {}).pop(model or "*", None)
+            _overload.get(account_id, {}).pop("*", None)  # whole-account mark
+            if not _overload.get(account_id):
+                _overload.pop(account_id, None)
+        _overload_save()
+    acc = ACCOUNTS.get(account_id)
+    if acc is not None and (acc.last_error or "").startswith("overloaded:"):
+        acc.last_error = None
+
+
+def _overload_entries(account_id, model=None, now=None):
+    now = time.time() if now is None else now
+    with _quota_lock:
+        data = _overload.get(account_id, {})
+        keys = [k for k in data if (model is None or k in (model, "*"))]
+        return {k: dict(data[k]) for k in keys
+                if isinstance(data.get(k), dict) and data[k].get("until", 0) > now}
+
+
+def overload_active(account_id, model=None, now=None):
+    return bool(_overload_entries(account_id, model, now))
+
+
+def _account_overload_view(account_id):
+    return {k: v for k, v in _overload_entries(account_id).items()
+            if v.get("until", 0) > time.time()}
+
+
+def _select_accounts(model=None, exclude=None, explicit=None):
+    exclude = set(exclude or ())
+    if explicit:
+        ids = [explicit]
+    else:
+        ids = list(ACCOUNTS)
+        pref = _preferred[0]
+        if pref in ids:
+            ids.remove(pref)
+            ids.insert(0, pref)
+    out = []
+    for aid in ids:
+        if aid in exclude:
+            continue
+        acc = ACCOUNTS.get(aid)
+        if acc is None:
+            continue
+        # A quota mark always wins, even for the preferred/pinned account,
+        # so pinning never burns an account past its limit.
+        if quota_active(aid, model):
+            continue
+        out.append(acc)
+    if not explicit:
+        # Skip overloaded accounts only while another account can serve;
+        # if every account is overloaded, still try them instead of 404ing.
+        live = [a for a in out if not overload_active(a.id, model)]
+        if live:
+            out = live
+    return out
+
+
+def _account_quota_view(account_id):
+    return {k: v for k, v in _quota_entries(account_id).items()
+            if v.get("until", 0) > time.time()}
+
+
 # ---------------------------------------------------------------- app control
 
 def _exe(pid):
@@ -98,25 +511,50 @@ def _exe(pid):
         return ""
 
 
-def app_running_pids():
+def _cmdline(pid):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def _proc_marker(pid):
+    try:
+        with open("/proc/%d/environ" % pid, "rb") as f:
+            raw = f.read()
+    except Exception:
+        return None
+    prefix = b"DEEPAI_BRIDGE_ACCOUNT="
+    for item in raw.split(b"\0"):
+        if item.startswith(prefix):
+            return item[len(prefix):].decode("utf-8", "replace")
+    return None
+
+
+def app_running_pids(account=None):
+    acc = ACCOUNTS.get(account or "default")
+    if acc is None:
+        return []
     pids = []
     for d in os.listdir("/proc"):
         if not d.isdigit():
             continue
-        # Match the real executable, never a substring of the full cmdline:
-        # an updater or an unrelated shell that merely mentions the app name
-        # must not be treated (and killed) as an app instance.
-        if _exe(int(d)) not in ("deepai-code", "DeepAI Code"):
+        pid = int(d)
+        if _exe(pid) not in ("deepai-code", "DeepAI Code"):
             continue
-        try:
-            with open("/proc/%s/cmdline" % d, "rb") as f:
-                cmd = f.read().replace(b"\0", b" ").decode("utf-8", "replace")
-        except Exception:
-            continue
+        cmd = _cmdline(pid)
         if ("--type=" in cmd or "crashpad" in cmd or "app.asar/node_modules" in cmd
                 or ".js " in cmd or ".mjs " in cmd or ".cjs " in cmd):
             continue
-        pids.append(int(d))
+        marker = _proc_marker(pid)
+        if marker == acc.id or ("--user-data-dir=" + acc.electron) in cmd:
+            pids.append(pid)
+        elif marker is None and acc.id == "default":
+            # A pre-upgrade app keyd or the desktop started has no marker yet.
+            if ("--user-data-dir=" not in cmd
+                    or ("--user-data-dir=" + acc.electron) in cmd):
+                pids.append(pid)
     return pids
 
 
@@ -127,58 +565,57 @@ def _pick_bin():
     return None
 
 
-SETTINGS = os.path.join(HOME, ".deepai-code/userdata/settings.json")
-GLOBAL_INSTANCE = os.environ.get("DEEPAI_GLOBAL_INSTANCE", "deepai")
-GLOBAL_MODEL = os.environ.get("DEEPAI_GLOBAL_MODEL", '["deepai","glm-5.3"]')
-
-
-def _ensure_global_harness():
-    """Pin the app to the harness that mints a transport-wide key.
-
-    A key minted for the deepseek harness answers deepseek models only; every
-    other model then 403s "This model requires its assigned harness". The
-    managed-pi instance (`deepai`) mints the capability the server accepts for
-    the whole catalog. The app picks that at startup from settings.json, so it
-    is rewritten before the spawn — the app is not running to overwrite it.
-    """
+def _ensure_global_harness(acc):
+    """Pin the app to the harness that mints a transport-wide key."""
+    settings = os.path.join(acc.home, "userdata/settings.json")
     try:
-        with open(SETTINGS) as f:
+        with open(settings) as f:
             cfg = json.load(f)
+    except FileNotFoundError:
+        cfg = {}
     except Exception as e:
-        log("settings unreadable: %s" % e)
+        log("[%s] settings unreadable: %s" % (acc.id, e))
         return
     cur = cfg.get("defaultModelSelection") or {}
     if cur.get("instanceId") == GLOBAL_INSTANCE:
         return
     try:
-        backup = SETTINGS + ".keyd.bak"
-        if not os.path.exists(backup):
+        os.makedirs(os.path.dirname(settings), mode=0o700, exist_ok=True)
+        backup = settings + ".keyd.bak"
+        if cfg and not os.path.exists(backup):
             with open(backup, "w") as f:
                 json.dump(cfg, f, indent=2)
+        model = os.environ.get("DEEPAI_GLOBAL_MODEL") or cur.get("model") or GLOBAL_MODEL
         cfg["defaultModelSelection"] = {"instanceId": GLOBAL_INSTANCE,
-                                        "model": GLOBAL_MODEL}
-        tmp = SETTINGS + ".tmp"
+                                        "model": model}
+        tmp = settings + ".tmp"
         with open(tmp, "w") as f:
             json.dump(cfg, f, indent=2)
-        os.replace(tmp, SETTINGS)
-        log("pinned harness to %s (was %s)" % (GLOBAL_INSTANCE, cur.get("instanceId")))
+        os.replace(tmp, settings)
+        log("[%s] pinned harness to %s (was %s)"
+            % (acc.id, GLOBAL_INSTANCE, cur.get("instanceId")))
     except Exception as e:
-        log("harness pin failed: %s" % e)
+        log("[%s] harness pin failed: %s" % (acc.id, e))
 
 
-def _spawn_app():
+def _spawn_app(acc):
     binary = _pick_bin()
     if not binary:
-        log("no app binary found")
+        log("[%s] no app binary found" % acc.id)
         return
-    _ensure_global_harness()
+    acc.ensure_dirs()
+    _ensure_global_harness(acc)
     env = dict(os.environ)
+    env["DEEPAI_CODE_HOME"] = acc.home
+    # The desktop app reads T3CODE_HOME (state/harness dir) and
+    # T3CODE_DESKTOP_USER_DATA_DIR (Electron userData + single-instance lock).
+    env["T3CODE_HOME"] = acc.home
+    env["T3CODE_DESKTOP_USER_DATA_DIR"] = acc.electron
+    env["DEEPAI_BRIDGE_ACCOUNT"] = acc.id
+    env["DEEPAI_CAPKEY_LOG"] = acc.cap_log
     env["DISPLAY"] = env.get("DISPLAY") or ":0"
     env["WAYLAND_DISPLAY"] = ""
     env["ELECTRON_OZONE_PLATFORM_HINT"] = "x11"
-    # XWayland rotates its cookie file on restart; a stale/missing XAUTHORITY
-    # makes every spawn die with "Missing X server or $DISPLAY" while DISPLAY
-    # is perfectly valid.
     if not env.get("XAUTHORITY") or not os.path.exists(env["XAUTHORITY"]):
         cookies = sorted(glob.glob("/run/user/%d/xauth_*" % os.getuid()),
                          key=os.path.getmtime, reverse=True)
@@ -187,13 +624,13 @@ def _spawn_app():
     shim = os.path.join(os.path.dirname(os.path.abspath(__file__)), "capkey.so")
     if os.path.exists(shim):
         env["LD_PRELOAD"] = shim
-    args = [binary, "--ozone-platform=x11", "--remote-debugging-port=9222"]
+    args = [binary, "--ozone-platform=x11",
+            "--remote-debugging-port=%d" % acc.cdp_port,
+            "--user-data-dir=%s" % acc.electron]
     try:
-        # The app's own stderr is the only place a startup failure explains
-        # itself; /dev/null turned every crash into a silent respawn.
-        if os.path.exists(APP_LOG) and os.path.getsize(APP_LOG) > 2 << 20:
-            os.replace(APP_LOG, APP_LOG + ".1")
-        out = open(APP_LOG, "ab")
+        if os.path.exists(acc.app_log) and os.path.getsize(acc.app_log) > 2 << 20:
+            os.replace(acc.app_log, acc.app_log + ".1")
+        out = open(acc.app_log, "ab")
     except Exception:
         out = subprocess.DEVNULL
     try:
@@ -201,21 +638,23 @@ def _spawn_app():
                                 stderr=out, stdin=subprocess.DEVNULL,
                                 start_new_session=True)
     except Exception as e:
-        log("spawn failed: %s" % e)
+        log("[%s] spawn failed: %s" % (acc.id, e))
+        acc.last_error = "spawn failed: %s" % e
         return
-    _app["proc"], _app["bin"] = proc, binary
-    _app["started"] = time.time()
-    log("spawned %s pid=%s" % (binary, proc.pid))
+    acc.app["proc"], acc.app["bin"] = proc, binary
+    acc.app["started"] = time.time()
+    log("[%s] spawned %s pid=%s cdp=%d home=%s"
+        % (acc.id, binary, proc.pid, acc.cdp_port, acc.home))
     if hasattr(out, "close"):
         out.close()
 
 
 def reap():
-    """Reap orphaned app descendants reparented to us; a subreaper that never
-    waits leaves one zombie per Electron helper per respawn."""
-    proc = _app.get("proc")
+    """Reap orphaned app descendants reparented to us."""
+    owned = {acc.app["proc"].pid for acc in ACCOUNTS.values()
+             if acc.app.get("proc") is not None}
     for c in _children(os.getpid()):
-        if proc is not None and c == proc.pid:
+        if c in owned:
             continue  # Popen.poll() owns this one's exit status
         try:
             os.waitpid(c, os.WNOHANG)
@@ -232,10 +671,10 @@ def _cpu_ticks(pid):
         return 0
 
 
-def app_tree():
-    """Every pid of the running app: roots plus all their descendants."""
+def app_tree(acc):
+    """Every pid of one account's running app: roots plus descendants."""
     tree = []
-    for root in app_running_pids():
+    for root in app_running_pids(acc.id):
         tree.append(root)
         for p in descendants(root):
             if p not in tree:
@@ -243,14 +682,9 @@ def app_tree():
     return tree
 
 
-def _server_tree():
-    """The app's model server and its harness children - where work happens.
-
-    Deliberately excludes the renderer and GPU process: an app parked on its
-    model picker still paints animations, which would read as "busy" forever.
-    """
+def _server_tree(acc):
     tree = []
-    for root in app_tree():
+    for root in app_tree(acc):
         if "apps/server" not in _cmdline(root):
             continue
         tree.append(root)
@@ -260,17 +694,13 @@ def _server_tree():
     return tree
 
 
-_act = {"inflight": 0, "last_touch": time.time()}
+def touch(acc):
+    acc.act["last_touch"] = time.time()
 
 
-def touch():
-    _act["last_touch"] = time.time()
-
-
-def _busy(samples, window=60.0, min_ticks_per_s=2):
-    """True if the app's server tree spent CPU over the last `window` seconds."""
+def _busy(acc, samples, window=60.0, min_ticks_per_s=2):
     now = time.time()
-    total = sum(_cpu_ticks(p) for p in _server_tree())
+    total = sum(_cpu_ticks(p) for p in _server_tree(acc))
     samples.append((now, total))
     while samples and now - samples[0][0] > window:
         samples.pop(0)
@@ -281,41 +711,36 @@ def _busy(samples, window=60.0, min_ticks_per_s=2):
 
 
 def idle_monitor():
-    """Stop only the app we started, and only when no session is running.
-
-    "No session" needs two signals: nothing in flight through the proxy, and a
-    quiet model-server tree. The last touch alone would close the app between
-    two turns of an open conversation.
-    """
-    samples = []
+    samples = {}
     while True:
         time.sleep(15)
         reap()
-        proc = _app.get("proc")
-        if proc is not None and proc.poll() is not None:
-            log("app exited rc=%s after %.0fs"
-                % (proc.returncode, time.time() - _app.get("started", 0.0)))
-            _app["proc"] = None
-            _cache.update(token=None, url=None, pid=None)
-            continue
-        # Only ever stop the instance we launched. A user-started app is used
-        # as-is; keyd has no business closing it.
-        if proc is None:
-            continue
-        if _act["inflight"] or time.time() - _act["last_touch"] < IDLE_SECONDS:
-            continue
-        if _busy(samples):
-            continue
-        log("idle %ds, stopping app pid=%s"
-            % (int(time.time() - _act["last_touch"]), proc.pid))
-        try:
-            os.killpg(os.getpgid(proc.pid), 15)
-            time.sleep(5)
-            os.killpg(os.getpgid(proc.pid), 9)
-        except Exception as e:
-            log("stop failed: %s" % e)
-        _app["proc"] = None
-        _cache.update(token=None, url=None, pid=None)
+        for acc in list(ACCOUNTS.values()):
+            proc = acc.app.get("proc")
+            if proc is not None and proc.poll() is not None:
+                log("[%s] app exited rc=%s after %.0fs"
+                    % (acc.id, proc.returncode,
+                       time.time() - acc.app.get("started", 0.0)))
+                acc.app["proc"] = None
+                acc.cache.update(token=None, url=None, pid=None)
+                continue
+            if proc is None:
+                continue
+            if acc.act["inflight"] or time.time() - acc.act["last_touch"] < IDLE_SECONDS:
+                continue
+            s = samples.setdefault(acc.id, [])
+            if _busy(acc, s):
+                continue
+            log("[%s] idle %ds, stopping app pid=%s"
+                % (acc.id, int(time.time() - acc.act["last_touch"]), proc.pid))
+            try:
+                os.killpg(os.getpgid(proc.pid), 15)
+                time.sleep(5)
+                os.killpg(os.getpgid(proc.pid), 9)
+            except Exception as e:
+                log("[%s] stop failed: %s" % (acc.id, e))
+            acc.app["proc"] = None
+            acc.cache.update(token=None, url=None, pid=None)
 
 
 # ------------------------------------------------------------ token discovery
@@ -357,27 +782,13 @@ def descendants(root=None):
     return seen
 
 
-def _cmdline(pid):
-    try:
-        with open("/proc/%d/cmdline" % pid, "rb") as f:
-            return f.read().replace(b"\0", b" ").decode("utf-8", "replace")
-    except Exception:
-        return ""
-
-
 ENV_TOKEN_KEYS = ("T3_DEEPAI_OPENCODE_TOKEN", "T3_DEEPAI_MODEL_TOKEN",
                   "T3_DEEPAI_MODEL_TOKEN_SHELL", "T3_DEEPAI_QUERY_TOKEN")
 
 
-def env_tokens():
-    """Capability tokens the app exports to its harness children.
-
-    The app's own opencode harness receives the global capability, which
-    allows every catalog model; a per-turn harness receives only its model's
-    scope. Reading these is cheaper than scanning memory and covers the case
-    where a turn's header was never recorded."""
+def env_tokens(acc):
     out = []
-    for pid in app_tree():
+    for pid in app_tree(acc):
         try:
             with open("/proc/%d/environ" % pid, "rb") as f:
                 raw = f.read()
@@ -395,11 +806,6 @@ def env_tokens():
 
 
 def memory_tokens(pid, limit=4000, deadline=None, max_normal=500):
-    """Yield capability-token candidates from a process's readable memory.
-
-    Header-adjacent tokens come first: a token that was just placed in an
-    Authorization header is what we actually want, and trying it first keeps
-    the validation set small. Stops early once `deadline` passes."""
     priority, normal, seen = [], [], set()
 
     def add(s, bucket):
@@ -465,9 +871,11 @@ def listening_ports(pids):
     return ports
 
 
-def managed_urls():
+def managed_urls(acc):
     urls = []
-    for path in MANAGED_CONFIGS:
+    paths = ([os.path.join(acc.home, "userdata/deepai/opencode/opencode.json")]
+             + (MANAGED_LEGACY if acc.id == "default" else []))
+    for path in paths:
         try:
             with open(path) as f:
                 cfg = json.load(f)
@@ -480,26 +888,29 @@ def managed_urls():
     return urls
 
 
-def _validate(url, token, model):
-    """Probe one key/model pair: "ok", "quota" or "no".
+def _classify(status, text):
+    """Upstream error -> "overloaded", "quota" or "no".
 
-    The model server requires a system message; a missing one returns 400
-    "This request cannot be accepted." even for a good token. A text-only
-    token answers 403 "This harness cannot access this operation." when
-    `tools` is present, so only a 200 proves tool capability.
-
-    "quota" is a separate answer from "no": the request authenticated and
-    matched the harness, then hit a daily Theos/rate limit. Treating that as
-    "this model does not work" would strip every quota-blocked model from the
-    clients' configs until the next probe.
+    Overload is checked first: a busy server (e.g. "models are under
+    heavy load") is an empty-mark/cooldown, not a Theos quota block,
+    and the key itself is still valid.
     """
+    text = (text or "").lower()
+    if any(w in text for w in OVERLOAD_WORDS) or status in (503, 529):
+        return "overloaded"
+    if status in (403, 429) and any(w in text for w in (
+            "theos", "rate limit", "too many requests", "daily limit",
+            "quota", "try again at")):
+        return "quota"
+    return "no"
+
+
+def _validate(url, token, model):
+    """Probe one key/model pair: "ok", "quota" or "no"."""
     body = json.dumps({
         "model": model,
         "messages": [
             {"role": "system", "content": "You are a helpful assistant."},
-            # One word, one token: validation only needs to prove the key can
-            # call the model, and a long answer just adds latency to every
-            # cold start.
             {"role": "user", "content": "Reply with one word: OK"},
         ],
         "max_tokens": 1,
@@ -518,11 +929,7 @@ def _validate(url, token, model):
             text = e.read().decode("utf-8", "replace").lower()
         except Exception:
             text = ""
-        if e.code in (403, 429) and any(w in text for w in (
-                "theos", "rate limit", "too many requests", "daily limit",
-                "quota", "try again at")):
-            return "quota"
-        return "no"
+        return _classify(e.code, text)
     except Exception:
         return "no"
 
@@ -532,11 +939,6 @@ def _valid(url, token):
 
 
 def _is_transport(url, cache={}):
-    """Only the model transport owns keys; sibling ports 404 every path.
-
-    One unauthenticated probe tells them apart, and the answer is cached for a
-    minute so a scan does not pay for it on every candidate.
-    """
     now = time.time()
     if url in cache and now - cache[url][0] < 60:
         return cache[url][1]
@@ -554,12 +956,10 @@ def _is_transport(url, cache={}):
     return ok
 
 
-def keyfile_tokens(limit=50):
-    """Tokens captured from live Authorization headers by capkey.so, newest first."""
-    path = os.path.join(CACHE, "captured_keys.log")
+def keyfile_tokens(acc, limit=50):
     out = []
     try:
-        with open(path) as f:
+        with open(acc.cap_log) as f:
             lines = f.readlines()[-limit:]
     except Exception:
         return out
@@ -574,30 +974,20 @@ REJECT_TTL = 90
 _rejected = {}
 
 
-def _match(candidates, urls, pid, deadline=None, models=None):
-    """Validate candidates, skipping tokens already known dead.
-
-    A memory scan returns hundreds of token-shaped strings; almost all are
-    old turns' keys that rotate away, so revalidating them every round costs
-    minutes of CPU and is why cold starts lingered past the client deadline."""
+def _match(candidates, urls, pid, deadline=None, models=None, account_id=None):
     now = time.time()
     for token in dict.fromkeys(candidates):
         for url in urls:
             for model in (models or VALIDATE_MODELS):
-                # Key on url too: a token only fails for the port (and turn
-                # scope) it was tried against, so a stale rejection must not
-                # block the same token after an app relaunch.
                 key = (url, token, model)
                 if _rejected.get(key, 0.0) > now:
                     continue
                 if deadline is not None and time.time() > deadline:
                     return None
                 state = _validate(url, token, model)
-                # "quota" still proves the key authenticated and matched the
-                # harness; only the daily allowance is spent.
-                if state in ("ok", "quota"):
-                    log("VALID key pid=%s url=%s model=%s (%s)"
-                        % (pid, url, model, state))
+                if state in ("ok", "quota", "overloaded"):
+                    log("VALID key account=%s pid=%s url=%s model=%s (%s)"
+                        % (account_id, pid, url, model, state))
                     return url, token, pid
                 _rejected[key] = time.time() + REJECT_TTL
     for key, expiry in list(_rejected.items()):
@@ -606,14 +996,12 @@ def _match(candidates, urls, pid, deadline=None, models=None):
     return None
 
 
-def _scan_order():
-    """Harness first: a live session's key is minted there, and that heap is
-    small. Then the app main process, then the model server. Renderer and GPU
-    processes are never worth reading (hundreds of MB, no key)."""
-    tree = [p for p in app_tree() if "--type=" not in _cmdline(p) and "crashpad" not in _cmdline(p)]
+def _scan_order(acc):
+    tree = [p for p in app_tree(acc)
+            if "--type=" not in _cmdline(p) and "crashpad" not in _cmdline(p)]
     groups = (
         [p for p in tree if "dsh/lib/bin.js" in _cmdline(p)],
-        app_running_pids(),
+        app_running_pids(acc.id),
         [p for p in tree if "apps/server" in _cmdline(p)],
     )
     order = []
@@ -624,74 +1012,63 @@ def _scan_order():
     return order
 
 
-def discover(deadline=None, models=None):
-    """Scan the app's processes, validate candidates, return (url, token, pid)."""
-    pids = _scan_order()
+def discover(acc, deadline=None, models=None):
+    pids = _scan_order(acc)
     if not pids:
         return None
     urls = []
-    for u in managed_urls() + ["http://127.0.0.1:%d/v1" % p for p in sorted(listening_ports(pids))]:
+    for u in managed_urls(acc) + ["http://127.0.0.1:%d/v1" % p
+                                  for p in sorted(listening_ports(pids))]:
         if u not in urls:
             urls.append(u)
     urls = [u for u in urls if _is_transport(u)]
     if not urls:
-        log("no model transport among %s" % pids)
+        log("[%s] no model transport among %s" % (acc.id, pids))
         return None
-    # Harness env vars first: they need no ptrace and include the app's global
-    # capability (open in opencode), which allows every catalog model.
-    env = env_tokens()
+    env = env_tokens(acc)
     if env:
-        hit = _match(env, urls, pids[0], deadline, models)
+        hit = _match(env, urls, pids[0], deadline, models, acc.id)
         if hit:
-            log("env key pid=%s" % hit[2])
+            log("[%s] env key pid=%s" % (acc.id, hit[2]))
             return hit
-    candidates = keyfile_tokens()
-    log("captured-header candidates=%d" % len(candidates))
-    # A token captured from a live Authorization header is the best candidate:
-    # validate it before paying for a memory scan.
+    candidates = keyfile_tokens(acc)
+    log("[%s] captured-header candidates=%d" % (acc.id, len(candidates)))
     if candidates:
-        hit = _match(candidates, urls, pids[0], deadline, models)
+        hit = _match(candidates, urls, pids[0], deadline, models, acc.id)
         if hit:
             return hit
     for pid in pids:
         found = memory_tokens(pid, deadline=deadline)
-        log("pid=%s candidates=%d" % (pid, len(found)))
+        log("[%s] pid=%s candidates=%d" % (acc.id, pid, len(found)))
         fresh = [t for t in found if t not in candidates]
         candidates.extend(fresh)
-        # Validate as we go: scanning every process before trying anything
-        # wastes the whole budget when the key is already in hand.
         if fresh:
-            hit = _match(fresh, urls, pid, deadline, models)
+            hit = _match(fresh, urls, pid, deadline, models, acc.id)
             if hit:
                 return hit
         if deadline is not None and time.time() > deadline:
             break
-    log("scan pids=%s urls=%s candidates=%d" % (pids, urls, len(candidates)))
-    hit = _match(candidates, urls, pids[0], deadline, models)
+    log("[%s] scan pids=%s urls=%s candidates=%d"
+        % (acc.id, pids, urls, len(candidates)))
+    hit = _match(candidates, urls, pids[0], deadline, models, acc.id)
     if hit:
         return hit
-    log("no valid key among %d candidates" % len(candidates))
+    log("[%s] no valid key among %d candidates" % (acc.id, len(candidates)))
     return None
 
 
-def _adopt_running():
-    """Point at an app the user started; keyd must never kill it.
-
-    If the live app is the one keyd spawned, keep the Popen handle so the idle
-    monitor can shut it down later."""
-    if not app_running_pids():
+def _adopt_running(acc):
+    if not app_running_pids(acc.id):
         return False
-    proc = _app.get("proc")
+    proc = acc.app.get("proc")
     if proc is not None and proc.poll() is None:
         return True
-    _app["proc"] = None
-    _app["started"] = 0.0
+    acc.app["proc"] = None
+    acc.app["started"] = 0.0
     return True
 
 
 def _port_alive(url):
-    """The transport port changes on every app launch; a cached url on a dead
-    port would send a valid token to nothing."""
     try:
         host, port = url.split("//", 1)[1].split("/", 1)[0].rsplit(":", 1)
         with socket.create_connection((host, int(port)), timeout=1.5):
@@ -701,11 +1078,6 @@ def _port_alive(url):
 
 
 def _capkey_loaded(pids):
-    """True when the app was launched with our LD_PRELOAD shim.
-
-    capkey.so is only injected by keyd's spawn, so its presence proves the
-    app is ours even if this keyd process lost the handle (e.g. after a
-    service restart), which output capture still works through."""
     for pid in pids:
         try:
             with open("/proc/%d/maps" % pid) as f:
@@ -716,212 +1088,197 @@ def _capkey_loaded(pids):
     return False
 
 
-def _harness_pids():
-    return [p for p in app_tree() if "dsh/lib/bin.js" in _cmdline(p)]
+def _harness_pids(acc):
+    return [p for p in app_tree(acc) if "dsh/lib/bin.js" in _cmdline(p)]
 
-def _warmup(deadline, force=False):
-    """Make the app start a turn, because an idle app has no key at all.
 
-    The key is minted when the app spawns its agent harness and dies with it,
-    so capture has to follow a live turn. The composer can be occluded (a
-    stray menu steals Enter), so a failed attempt is retried after Escape."""
+def _cdp_env(acc):
+    env = dict(os.environ)
+    env["DEEPAI_CDP_PORT"] = str(acc.cdp_port)
+    pids = app_running_pids(acc.id)
+    if pids:
+        env["DEEPAI_WINDOW_PID"] = str(pids[0])
+    return env
+
+
+def _warmup(acc, deadline, force=False):
     if not WARMUP:
         return False
-    if _warm["busy"]:
+    if acc.warm["busy"]:
         return False
-    # A harness can outlive its key (idle turn ended, token rotated), so a
-    # failed validation forces a fresh turn instead of trusting liveness.
-    if _harness_pids() and not force:
+    if _harness_pids(acc) and not force:
         return True
     if not os.path.exists(_cdp):
-        log("warmup unavailable: %s missing" % _cdp)
+        log("[%s] warmup unavailable: %s missing" % (acc.id, _cdp))
         return False
-    _warm["busy"], _warm["ts"] = True, time.time()
+    acc.warm["busy"], acc.warm["ts"] = True, time.time()
     try:
         began = time.time()
-        before = set(_harness_pids())
-        for attempt in (0, 1):
-            if attempt:
+        before = set(_harness_pids(acc))
+        # New accounts open the home/new-thread screen with the composer
+        # centered; existing threads keep it at the bottom. Try centered first
+        # with a short wait, then the bottom.
+        for mode, wait in (("center", 8), ("bottom", 20)):
+            if mode == "bottom":
                 try:
                     subprocess.run([sys.executable, _cdp, "esc"],
-                                   capture_output=True, timeout=15)
+                                   capture_output=True, timeout=15, env=_cdp_env(acc))
                 except Exception:
                     pass
                 time.sleep(1)
+            env = _cdp_env(acc)
+            env["DEEPAI_SEND_POS"] = mode
             try:
                 subprocess.run([sys.executable, _cdp, "send", WARMUP_TEXT],
-                               capture_output=True, timeout=30)
+                               capture_output=True, timeout=30, env=env)
             except Exception as e:
-                log("warmup failed: %s" % e)
+                log("[%s] warmup failed: %s" % (acc.id, e))
                 continue
-            until = min(deadline, time.time() + (25 if attempt == 0 else 35))
+            until = min(deadline, time.time() + wait)
             while time.time() < until:
-                if set(_harness_pids()) - before:
-                    log("warmup started a harness after %.0fs" % (time.time() - began))
-                    time.sleep(2)  # let the harness issue its first model call
+                if set(_harness_pids(acc)) - before:
+                    log("[%s] warmup started a harness after %.0fs"
+                        % (acc.id, time.time() - began))
+                    time.sleep(2)
                     return True
-                time.sleep(1)
-        log("warmup produced no harness")
+                time.sleep(0.5)
+        log("[%s] warmup produced no harness" % acc.id)
     finally:
-        _warm["busy"] = False
+        acc.warm["busy"] = False
     return False
 
-def _store(hit):
-    _cache.update(url=hit[0], token=hit[1], pid=hit[2], ts=time.time(),
-                  validated=time.time())
+
+def _store(acc, hit):
+    acc.cache.update(url=hit[0], token=hit[1], pid=hit[2], ts=time.time(),
+                     validated=time.time())
+    acc.last_error = None
     try:
-        os.makedirs(CACHE, exist_ok=True)
-        tmp = STATE + ".tmp"
+        os.makedirs(acc.cache_dir, exist_ok=True)
+        tmp = acc.state_path + ".tmp"
         with open(tmp, "w") as f:
-            json.dump({"url": hit[0], "token": hit[1], "pid": hit[2],
-                       "ts": time.time()}, f)
+            json.dump({"account": acc.id, "url": hit[0], "token": hit[1],
+                       "pid": hit[2], "ts": time.time()}, f)
         os.chmod(tmp, 0o600)
-        os.replace(tmp, STATE)
+        os.replace(tmp, acc.state_path)
     except Exception as e:
-        log("state write failed: %s" % e)
+        log("[%s] state write failed: %s" % (acc.id, e))
 
 
-def ensure(deadline, refresh=False, models=None):
-    """Start the app if needed and validate a tool key before `deadline`.
-
-    This is the on-demand path: a request that needs DeepAI turns into a cold
-    start, a warmup turn if the app is idle, and a capture - instead of an
-    honest 404.
-    """
+def ensure(acc, deadline, refresh=False, models=None):
     began = time.time()
-    hit = None if refresh else _cached(models=models)
+    hit = None if refresh else _cached(acc, models=models)
     if hit:
         return hit
     with _spawn_lock:
-        if not app_running_pids():
-            _spawn_app()
-    while time.time() < deadline and not app_running_pids():
+        if not app_running_pids(acc.id):
+            _spawn_app(acc)
+    while time.time() < deadline and not app_running_pids(acc.id):
         time.sleep(1)
-    if not app_running_pids():
-        log("on-demand: app did not start")
+    if not app_running_pids(acc.id):
+        log("[%s] on-demand: app did not start" % acc.id)
+        acc.last_error = "app did not start"
         return None
     warmed = False
     while time.time() < deadline:
-        if not app_running_pids():
-            # A crash (or a single-instance app quitting) must not end the
-            # request: respawn until the deadline is spent.
+        if not app_running_pids(acc.id):
             with _spawn_lock:
-                if not app_running_pids():
-                    _spawn_app()
+                if not app_running_pids(acc.id):
+                    _spawn_app(acc)
             time.sleep(2)
             continue
-        _adopt_running()
-        if _app.get("proc") is None and not _capkey_loaded(app_running_pids()):
-            # The running app was started outside keyd: yama blocks memory
-            # reads and capkey is not preloaded, so only a header it already
-            # emitted can be captured. Try that once, then fail fast instead
-            # of burning the whole deadline.
-            hit = discover(deadline=min(deadline, time.time() + 15), models=models)
+        _adopt_running(acc)
+        if acc.app.get("proc") is None and not _capkey_loaded(app_running_pids(acc.id)):
+            hit = discover(acc, deadline=min(deadline, time.time() + 15), models=models)
             if hit:
-                _store(hit)
+                _store(acc, hit)
                 return hit
-            # A foreign app cannot be read (ptrace_scope=1) and capkey was
-            # never preloaded, so its key is unreachable. Restarting it through
-            # keyd is the only fix, and only when it has no turn in flight -
-            # an idle app has nothing to lose.
-            if ADOPT_FOREIGN and not _harness_pids():
-                log("foreign app is idle: restarting it through keyd to enable capture")
-                for pid in app_running_pids():
+            if ADOPT_FOREIGN and not _harness_pids(acc):
+                log("[%s] foreign app is idle: restarting it through keyd to enable capture"
+                    % acc.id)
+                for pid in app_running_pids(acc.id):
                     try:
                         os.kill(pid, signal.SIGTERM)
                     except Exception:
                         pass
                 time.sleep(3)
                 with _spawn_lock:
-                    if not app_running_pids():
-                        _spawn_app()
+                    if not app_running_pids(acc.id):
+                        _spawn_app(acc)
                 continue
-            log("foreign app has a turn in flight and cannot be captured "
-                "(ptrace_scope=1, capkey not preloaded); finish the turn, then retry")
+            log("[%s] foreign app has a turn in flight and cannot be captured "
+                "(ptrace_scope=1, capkey not preloaded); finish the turn, then retry"
+                % acc.id)
+            acc.last_error = "foreign app not capturable"
             return None
-        # An idle app has no key at all, so warming up first avoids a scan
-        # that can only fail (the old order burned ~15s per cold start).
         if not warmed:
             warmed = True
-            # Always force one turn: an existing harness may be bound to a
-            # different model's scope, and only a fresh turn mints for the
-            # model the client asked for.
+            # A profile that already completed a turn has a valid token in its
+            # cap log; try it before spending the deadline on UI warmup.
+            hit = discover(acc, deadline=min(deadline, time.time() + 3),
+                           models=models)
+            if hit:
+                _store(acc, hit)
+                log("[%s] on-demand key pid=%s after %.0fs"
+                    % (acc.id, hit[2], time.time() - began))
+                return hit
             if WARMUP:
-                _warmup(min(deadline, time.time() + 30), force=True)
-        # capkey captures the header of the newest turn; the app may still
-        # hold the key of the session that minted our last one.
-        # Retry quickly: a capture attempt takes seconds, and waiting longer
-        # only pushes a queued parallel request past the client's deadline.
-        hit = discover(deadline=min(deadline, time.time() + 15), models=models)
+                _warmup(acc, min(deadline, time.time() + 30), force=refresh)
+        hit = discover(acc, deadline=min(deadline, time.time() + 15), models=models)
         if hit:
-            _store(hit)
-            log("on-demand key pid=%s after %.0fs" % (hit[2], time.time() - began))
+            _store(acc, hit)
+            log("[%s] on-demand key pid=%s after %.0fs"
+                % (acc.id, hit[2], time.time() - began))
             return hit
         time.sleep(0.5)
-    log("on-demand capture timed out after %.0fs" % (time.time() - began))
+    log("[%s] on-demand capture timed out after %.0fs" % (acc.id, time.time() - began))
+    if not acc.last_error:
+        acc.last_error = "capture timed out"
     return None
 
 
-def _cached(max_age=TOKEN_TTL, models=None):
-    """Cached key, revalidated once it is older than max_age.
-
-    Tokens rotate with every app session, so trusting a cache entry by pid
-    liveness alone hands the proxy dead keys (403 "requires its assigned
-    harness") minutes after capture.
-    """
-    if not _cache["token"] or not _cache["pid"] or not os.path.exists("/proc/%d" % _cache["pid"]):
+def _cached(acc, max_age=TOKEN_TTL, models=None):
+    c = acc.cache
+    if not c["token"] or not c["pid"] or not os.path.exists("/proc/%d" % c["pid"]):
         return None
-    if time.time() - _cache.get("validated", 0.0) <= max_age and _port_alive(_cache["url"]):
-        return _cache["url"], _cache["token"], _cache["pid"]
-    if _cache["url"] and any(_validate(_cache["url"], _cache["token"], m)
-                             in ("ok", "quota")
-                             for m in (models or VALIDATE_MODELS)):
-        _cache["validated"] = time.time()
-        return _cache["url"], _cache["token"], _cache["pid"]
-    log("cached key stopped validating pid=%s" % _cache["pid"])
-    _cache.update(token=None, url=None, pid=None)
+    if time.time() - c.get("validated", 0.0) <= max_age and _port_alive(c["url"]):
+        return c["url"], c["token"], c["pid"]
+    if c["url"] and any(_validate(c["url"], c["token"], m) in ("ok", "quota", "overloaded")
+                        for m in (models or VALIDATE_MODELS)):
+        c["validated"] = time.time()
+        return c["url"], c["token"], c["pid"]
+    log("[%s] cached key stopped validating pid=%s" % (acc.id, c["pid"]))
+    c.update(token=None, url=None, pid=None)
     return None
 
 
-def _scan_worker():
+def _scan_worker(acc):
     try:
-        hit = discover(deadline=time.time() + 120)
+        hit = discover(acc, deadline=time.time() + 120)
         if hit:
-            _store(hit)
+            _store(acc, hit)
         else:
-            _cache["ts"] = time.time()
+            acc.cache["ts"] = time.time()
     except Exception as e:
-        log("scan failed: %s" % e)
+        log("[%s] scan failed: %s" % (acc.id, e))
     finally:
-        with _scan_lock:
-            _scan["running"] = False
+        acc.scan["running"] = False
 
 
-def current():
-    """Return a valid (url, token, pid) or None.
-
-    Never blocks: a cache miss starts a background scan and answers from the
-    last known state meanwhile, so HTTP clients are not stuck behind a
-    multi-minute memory scan.
-    """
-    hit = _cached()
+def current(acc):
+    hit = _cached(acc)
     if hit:
         return hit
-    with _scan_lock:
-        if not _scan["running"] and time.time() - _cache["ts"] >= 5:
-            _scan["running"] = True
-            threading.Thread(target=_scan_worker, daemon=True).start()
+    if not acc.scan["running"] and time.time() - acc.cache["ts"] >= 5:
+        acc.scan["running"] = True
+        threading.Thread(target=_scan_worker, args=(acc,), daemon=True).start()
     return None
 
 
-_cap = {"token": None, "models": None, "ts": 0.0}
-CAP_TTL = int(os.environ.get("DEEPAI_SCOPE_TTL", "600"))
-
-
-def catalog_models():
-    """Model ids the app itself lists, without the ones it cannot serve."""
-    for root in (os.path.expanduser("~/.deepai-code"),
-                 os.path.expanduser("~/Applications/DeepAI Code.home/.deepai-code")):
+def catalog_models(acc):
+    roots = [acc.home]
+    if acc.id == "default":
+        roots.append(os.path.expanduser("~/Applications/DeepAI Code.home/.deepai-code"))
+    for root in roots:
         try:
             with open(os.path.join(root, "userdata/deepai/pi/deepai/models.json")) as f:
                 models = json.load(f)["providers"]["deepai"]["models"]
@@ -931,25 +1288,16 @@ def catalog_models():
     return []
 
 
-def capable_models():
-    """Which catalog models the current key can actually call.
-
-    A scoped key (one harness's turn) only allows that harness's models; a
-    global key allows everything. Probing is the only reliable answer, so the
-    result is cached rather than guessed.
-    """
+def _account_capable(acc):
     now = time.time()
-    hit = _cached(models=None) or current()
+    hit = _cached(acc) or current(acc)
     if not hit:
-        return [], "no key"
+        return []
     url, token = hit[0], hit[1]
-    # The cache belongs to the key that produced it: a fresh token is a fresh
-    # scope, and a deepseek-harness key would otherwise keep hiding every
-    # other model for the whole TTL.
-    if (_cap["models"] is not None and _cap.get("token") == token
-            and now - _cap["ts"] < CAP_TTL):
-        return _cap["models"], "cached"
-    ids = catalog_models()
+    if (acc.cap["models"] is not None and acc.cap.get("token") == token
+            and now - acc.cap["ts"] < CAP_TTL):
+        return acc.cap["models"]
+    ids = catalog_models(acc)
     with _cap_lock:
         got, quota = [], []
         for model in ids:
@@ -957,19 +1305,32 @@ def capable_models():
             if state == "ok":
                 got.append(model)
             elif state == "quota":
-                # Listed, because the key can call it; the allowance is just
-                # spent right now. Dropping it would hide the model from every
-                # client until the next probe.
                 got.append(model)
                 quota.append(model)
+            elif state == "overloaded":
+                got.append(model)
         if quota:
-            log("capability: %d/%d answered, %d quota-blocked"
-                % (len(got) - len(quota), len(ids), len(quota)))
-        _cap.update(token=token, models=got, ts=time.time())
-    changed = got != _cap.get("written")
-    _cap["written"] = got
+            log("[%s] capability: %d/%d answered, %d quota-blocked"
+                % (acc.id, len(got) - len(quota), len(ids), len(quota)))
+        acc.cap.update(token=token, models=got, ts=time.time())
+    log("[%s] capability: %d/%d models for the current key"
+        % (acc.id, len(got), len(ids)))
+    return got
+
+
+def capable_models():
+    got_set = None
+    for acc in list(ACCOUNTS.values()):
+        models = _account_capable(acc)
+        if models:
+            got_set = set(models) if got_set is None else got_set | set(models)
+    if got_set is None:
+        return [], "no key"
+    got = sorted(got_set)
+    changed = got != _cap_union.get("written")
+    _cap_union["written"] = got
     try:
-        path = os.path.join(os.path.dirname(STATE), "capable.json")
+        path = os.path.join(CACHE, "capable.json")
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
             json.dump({"models": got, "ts": time.time()}, f)
@@ -977,25 +1338,24 @@ def capable_models():
     except Exception as e:
         log("capable write failed: %s" % e)
     if changed:
-        # Clients read provider configs, not /v1/models: keep them truthful.
         try:
             subprocess.Popen([os.path.expanduser("~/.local/bin/deepai-model-sync")],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             pass
-    log("capability: %d/%d models for the current key" % (len(got), len(ids)))
     return got, "probed"
 
 
 def _seed_cache():
-    """Answer from the last validated key immediately after a restart."""
-    try:
-        with open(STATE) as f:
-            d = json.load(f)
-        if d.get("token") and d.get("pid") and os.path.exists("/proc/%d" % d["pid"]):
-            _cache.update(url=d["url"], token=d["token"], pid=d["pid"], ts=d.get("ts", 0.0))
-    except Exception:
-        pass
+    for acc in ACCOUNTS.values():
+        try:
+            with open(acc.state_path) as f:
+                d = json.load(f)
+            if d.get("token") and d.get("pid") and os.path.exists("/proc/%d" % d["pid"]):
+                acc.cache.update(url=d["url"], token=d["token"], pid=d["pid"],
+                                 ts=d.get("ts", 0.0))
+        except Exception:
+            continue
 
 
 # --------------------------------------------------------------------- server
@@ -1017,79 +1377,229 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path, _, query = self.path.partition("?")
         path = path.rstrip("/")
+        query = parse_qs(query)
         if path == "/launch":
-            # Single entry point for every way the app gets started: spawned
-            # here it carries the capkey preload, so its key is always
-            # readable. Anything started any other way is uncapturable.
+            aid = (query.get("account", ["default"])[0] or "default")
+            if aid not in ACCOUNTS:
+                try:
+                    add_account(aid)
+                except ValueError as e:
+                    self._json(400, {"error": str(e)})
+                    return
+            acc = ACCOUNTS[aid]
             with _spawn_lock:
                 started = False
-                if not app_running_pids():
-                    _spawn_app()
+                if not app_running_pids(acc.id):
+                    _spawn_app(acc)
                     started = True
             for _ in range(40):
-                if app_running_pids():
+                if app_running_pids(acc.id):
                     break
                 time.sleep(0.5)
-            pids = app_running_pids()
-            touch()
-            self._json(200, {"ok": bool(pids), "pid": pids[0] if pids else None,
+            pids = app_running_pids(acc.id)
+            touch(acc)
+            self._json(200, {"ok": bool(pids), "account": acc.id,
+                             "pid": pids[0] if pids else None,
                              "started": started})
         elif path == "/models":
             models, source = capable_models()
             self._json(200, {"models": models, "source": source})
+        elif path == "/accounts":
+            out = []
+            for acc in ACCOUNTS.values():
+                _refresh_identity(acc)
+                pids = app_running_pids(acc.id)
+                q = _account_quota_view(acc.id)
+                ov = _account_overload_view(acc.id)
+                state = "empty" if q else ("overload" if ov else
+                                           ("ready" if acc.cache["token"] else
+                                            ("running" if pids else "stopped")))
+                out.append({
+                    "id": acc.id,
+                    "username": acc.username,
+                    "state": state,
+                    "running": bool(pids),
+                    "pid": pids[0] if pids else None,
+                    "cdp_port": acc.cdp_port,
+                    "home": acc.home,
+                    "last_used": acc.last_used or None,
+                    "last_error": acc.last_error,
+                    "quota_hits": acc.quota_hits,
+                    "quota": q,
+                    "overload_hits": acc.overload_hits,
+                    "overload": ov,
+                    "preferred": acc.id == _preferred[0],
+                })
+            self._json(200, {"accounts": out, "preferred": _preferred[0]})
         elif path == "/health":
-            pids = app_running_pids()
+            pids = app_running_pids("default")
+            oldest = min((int(time.time() - a.act["last_touch"])
+                          for a in ACCOUNTS.values()), default=0)
             self._json(200, {"ok": bool(pids), "app_pid": pids[0] if pids else None,
-                             "idle": int(time.time() - _act["last_touch"])})
+                             "idle": oldest,
+                             "accounts": len(ACCOUNTS)})
         elif path == "/token":
-            query = parse_qs(query)
             try:
                 wait = int(query.get("wait", ["0"])[0])
             except Exception:
                 wait = 0
             refresh = query.get("refresh", ["0"])[0] not in ("0", "")
             models = [m for m in query.get("model", []) if m]
+            explicit = (query.get("account", [""])[0] or None)
+            exclude = []
+            for val in query.get("exclude", []):
+                exclude.extend(x for x in val.split(",") if x)
             if refresh and not wait:
                 wait = 60
             wait = max(0, min(MAX_WAIT, wait))
+            candidates = _select_accounts(models[0] if models else None,
+                                          exclude, explicit)
+            if explicit and explicit not in ACCOUNTS:
+                self._json(404, {"error": "unknown account %s" % explicit})
+                return
+            if not candidates:
+                msg = "no tool-capable key found"
+                if models:
+                    msg += " for model %s" % models[0]
+                if exclude:
+                    msg += " (excluded %s)" % ",".join(exclude)
+                self._json(404, {"error": msg})
+                return
             hit = None
+            chosen = None
             if wait or refresh:
-                _act["inflight"] += 1
-                try:
-                    hit = ensure(time.time() + wait, refresh=refresh, models=models or None)
-                finally:
-                    _act["inflight"] -= 1
+                for acc in candidates:
+                    deadline = time.time() + wait
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        break
+                    acc.act["inflight"] += 1
+                    try:
+                        hit = ensure(acc, deadline, refresh=refresh,
+                                     models=models or None)
+                    finally:
+                        acc.act["inflight"] -= 1
+                    if hit:
+                        chosen = acc
+                        break
+                    if not refresh:
+                        exclude.append(acc.id)
             else:
-                hit = current()
-            if hit:
-                touch()
-                self._json(200, {"url": hit[0], "token": hit[1], "pid": hit[2]})
+                for acc in candidates:
+                    hit = current(acc)
+                    if hit:
+                        chosen = acc
+                        break
+            if hit and chosen:
+                touch(chosen)
+                chosen.last_used = time.time()
+                self._json(200, {"url": hit[0], "token": hit[1],
+                                 "pid": hit[2], "account": chosen.id})
             else:
                 msg = "no tool-capable key found"
                 if models:
-                    msg += " for model %s (open DeepAI Code, select it and send one message)" % models[0]
+                    msg += " for model %s" % models[0]
                 self._json(404, {"error": msg})
         else:
             self._json(404, {"error": "unknown path"})
 
+    def do_POST(self):
+        path, _, _ = self.path.partition("?")
+        path = path.rstrip("/")
+        if path not in ("/quota", "/overload", "/pin", "/accounts/add"):
+            self._json(404, {"error": "unknown path"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            data = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            self._json(400, {"error": "invalid json"})
+            return
+        if path == "/accounts/add":
+            aid = (data.get("account") or "").strip()
+            try:
+                acc = add_account(aid)
+            except ValueError as e:
+                self._json(400, {"error": str(e)})
+                return
+            started = False
+            if data.get("launch"):
+                with _spawn_lock:
+                    if not app_running_pids(acc.id):
+                        acc.ensure_dirs()
+                        _spawn_app(acc)
+                        started = True
+            self._json(200, {"ok": True, "account": acc.id,
+                             "started": started, "home": acc.home})
+            return
+        if path == "/pin":
+            aid = (data.get("account") or "").strip() or None
+            if aid is not None and aid not in ACCOUNTS:
+                self._json(404, {"error": "unknown account %s" % aid})
+                return
+            pref = set_preferred(aid)
+            self._json(200, {"ok": True, "preferred": pref})
+            return
+        aid = data.get("account")
+        model = data.get("model")
+        action = data.get("action") or "mark"
+        if aid not in ACCOUNTS:
+            self._json(404, {"error": "unknown account %s" % aid})
+            return
+        if path == "/overload":
+            if action == "clear":
+                overload_clear(aid, model)
+            elif action == "mark":
+                overload_mark(aid, model, data.get("message") or "")
+            else:
+                self._json(400, {"error": "action must be mark or clear"})
+                return
+            self._json(200, {"ok": True, "account": aid,
+                             "overload": _account_overload_view(aid)})
+            return
+        if action == "clear":
+            quota_clear(aid, model)
+        elif action == "mark":
+            quota_mark(aid, model, data.get("message") or "")
+        else:
+            self._json(400, {"error": "action must be mark or clear"})
+            return
+        self._json(200, {"ok": True, "account": aid,
+                         "quota": _account_quota_view(aid)})
+
 
 def become_subreaper():
-    """Orphaned app descendants reparent to us, not init, so they stay readable."""
     try:
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        if libc.prctl(36, 1, 0, 0, 0) != 0:
             log("subreaper failed errno=%d" % ctypes.get_errno())
     except Exception as e:
         log("subreaper error %s" % e)
 
 
 def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "add-account":
+        _init_accounts()
+        _quota_load()
+        _overload_load()
+        try:
+            acc = add_account(sys.argv[2])
+        except ValueError as e:
+            raise SystemExit(str(e))
+        print("account %s ready: home=%s electron=%s cdp=%d\n"
+              "login: curl -s 'http://127.0.0.1:8797/launch?account=%s' then log in "
+              "in that app window" % (acc.id, acc.home, acc.electron, acc.cdp_port, acc.id))
+        return
     os.makedirs(CACHE, exist_ok=True)
+    _init_accounts()
+    _quota_load()
+    _overload_load()
     become_subreaper()
     _seed_cache()
     threading.Thread(target=idle_monitor, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", 8797), Handler)
-    log("keyd listening on 127.0.0.1:8797")
+    log("keyd listening on 127.0.0.1:8797 accounts=%s"
+        % ",".join(ACCOUNTS))
     srv.serve_forever()
 
 

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Minimal CDP driver for the DeepAI Code window.
+"""Drive the DeepAI Code window.
+
+Uses CDP when the app still exposes it, otherwise falls back to X11 input
+(the packaged 0.3.60 app strips --remote-debugging-port).
 
 Usage:
   cdp.py eval '<js expression>'
@@ -7,13 +10,20 @@ Usage:
   cdp.py send '<message>'
   cdp.py targets
 """
+import ctypes
+import ctypes.util
 import json
+import os
+import re
+import subprocess
 import sys
+import time
 import urllib.request
 
 from websockets.sync.client import connect
 
-CDP = "http://127.0.0.1:9222"
+CDP = os.environ.get("DEEPAI_CDP_URL") or (
+    "http://127.0.0.1:%s" % os.environ.get("DEEPAI_CDP_PORT", "9222"))
 
 
 def page_ws():
@@ -52,14 +62,208 @@ class Session:
         self.ws.close()
 
 
+# --------------------------------------------------------------- X11 fallback
+
+class X11:
+    def __init__(self):
+        self.x11 = ctypes.CDLL("libX11.so.6")
+        self.xtst = ctypes.CDLL("libXtst.so.6")
+        self.x11.XOpenDisplay.restype = ctypes.c_void_p
+        self.x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self.x11.XKeysymToKeycode.restype = ctypes.c_uint
+        self.x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self.x11.XStringToKeysym.restype = ctypes.c_ulong
+        self.x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+        self.x11.XkbKeycodeToKeysym.restype = ctypes.c_ulong
+        self.x11.XkbKeycodeToKeysym.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int]
+        self.x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        self.x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        self.x11.XInternAtom.restype = ctypes.c_ulong
+        self.x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        self.x11.XSendEvent.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long,
+            ctypes.c_void_p]
+        self.xtst.XTestFakeKeyEvent.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+        self.xtst.XTestFakeMotionEvent.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+        self.xtst.XTestFakeButtonEvent.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+        self.dpy = self.x11.XOpenDisplay(None)
+        if not self.dpy:
+            raise RuntimeError("cannot open X display")
+
+    def flush(self, pause=0.03):
+        self.x11.XFlush(self.dpy)
+        time.sleep(pause)
+
+    def window_for_pid(self, pid):
+        out = subprocess.run(["xwininfo", "-root", "-tree"],
+                             capture_output=True, text=True, timeout=5).stdout
+        ids = []
+        for line in out.splitlines():
+            if "org.deepai.code" not in line and '"DeepAI Code"' not in line:
+                continue
+            m = re.match(r"\s*(0x[0-9a-fA-F]+)", line)
+            if not m:
+                continue
+            wid = int(m.group(1), 16)
+            if wid in ids:
+                continue
+            prop = subprocess.run(
+                ["xprop", "-id", hex(wid), "_NET_WM_PID"],
+                capture_output=True, text=True, timeout=5).stdout
+            pm = re.search(r"=\s*(\d+)", prop)
+            if pm and int(pm.group(1)) == pid:
+                ids.append(wid)
+                geom = subprocess.run(
+                    ["xwininfo", "-id", hex(wid)],
+                    capture_output=True, text=True, timeout=5).stdout
+                x = int(re.search(r"Absolute upper-left X:\s+(-?\d+)", geom).group(1))
+                y = int(re.search(r"Absolute upper-left Y:\s+(-?\d+)", geom).group(1))
+                w = int(re.search(r"Width:\s+(\d+)", geom).group(1))
+                h = int(re.search(r"Height:\s+(\d+)", geom).group(1))
+                return wid, x, y, w, h
+        return ids[0] if ids else None
+
+    def _kwin_activate(self, pid):
+        """KWin is the only reliable way to raise/activate a window on this desktop."""
+        try:
+            cache = os.path.expanduser("~/.cache/deepai-transport/accounts")
+            os.makedirs(cache, exist_ok=True)
+            path = os.path.join(cache, "activate-%s.js" % pid)
+            with open(path, "w") as f:
+                f.write(
+                    "const list=(typeof workspace.windowList==='function')?"
+                    "workspace.windowList():workspace.clientList();"
+                    "for(const w of list){if(String(w.pid)===%r){"
+                    "if(w.minimized)w.minimized=false;"
+                    "workspace.activeWindow=w;}}\n" % str(pid))
+            env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":0"))
+            subprocess.run(["qdbus6", "org.kde.KWin", "/Scripting", "loadScript",
+                            path, "deepai-bridge-activate"],
+                           env=env, capture_output=True, timeout=5)
+            subprocess.run(["qdbus6", "org.kde.KWin", "/Scripting", "start"],
+                           env=env, capture_output=True, timeout=5)
+            time.sleep(0.3)
+            return True
+        except Exception:
+            return False
+
+    def focus(self, wid, pid=None):
+        if pid is None:
+            pid = os.environ.get("DEEPAI_WINDOW_PID")
+        if pid and self._kwin_activate(int(pid)):
+            return
+        root = self.x11.XDefaultRootWindow(self.dpy)
+        atom = self.x11.XInternAtom(self.dpy, b"_NET_ACTIVE_WINDOW", False)
+        # EWMH activation: KWin raises/deiconifies and gives this window focus.
+        class XClientMessageEvent(ctypes.Structure):
+            _fields_ = [
+                ("type", ctypes.c_int),
+                ("serial", ctypes.c_ulong),
+                ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p),
+                ("window", ctypes.c_ulong),
+                ("message_type", ctypes.c_ulong),
+                ("format", ctypes.c_int),
+                ("data", ctypes.c_ulong * 5),
+            ]
+        ev = XClientMessageEvent()
+        ev.type = 33  # ClientMessage
+        ev.display = self.dpy
+        ev.window = wid
+        ev.message_type = atom
+        ev.format = 32
+        ev.data[0] = 2  # source: pager
+        ev.data[1] = 0  # CurrentTime
+        self.x11.XSendEvent(self.dpy, root, False,
+                            0x180000, ctypes.byref(ev))  # SubstructureRedirect|Notify
+        self.x11.XRaiseWindow(self.dpy, wid)
+        self.x11.XSetInputFocus(self.dpy, wid, 2, 0)
+        self.flush(0.4)
+
+    def click(self, x, y):
+        self.xtst.XTestFakeMotionEvent(self.dpy, -1, int(x), int(y), 0)
+        self.xtst.XTestFakeButtonEvent(self.dpy, 1, 1, 0)
+        self.xtst.XTestFakeButtonEvent(self.dpy, 1, 0, 0)
+        self.flush(0.2)
+
+    def key(self, keysym, shift=False):
+        code = self.x11.XKeysymToKeycode(self.dpy, keysym)
+        if not code:
+            return
+        shift_code = self.x11.XKeysymToKeycode(self.dpy, 0xFFE1)
+        if shift:
+            self.xtst.XTestFakeKeyEvent(self.dpy, shift_code, 1, 0)
+        self.xtst.XTestFakeKeyEvent(self.dpy, code, 1, 0)
+        self.xtst.XTestFakeKeyEvent(self.dpy, code, 0, 0)
+        if shift:
+            self.xtst.XTestFakeKeyEvent(self.dpy, shift_code, 0, 0)
+        self.flush(0.02)
+
+    def type(self, text):
+        for ch in text:
+            ks = ord(ch) if 0x20 <= ord(ch) <= 0x7E else None
+            if ks is None:
+                continue
+            code = self.x11.XKeysymToKeycode(self.dpy, ks)
+            # If the unshifted key does not produce this keysym, use Shift.
+            base = self.x11.XkbKeycodeToKeysym(self.dpy, code, 0, 0)
+            shift = base != ks
+            self.key(ks, shift=shift)
+
+    def send(self, text):
+        self.key(0xFF0D)  # Return
+
+
+def x11_window():
+    pid = os.environ.get("DEEPAI_WINDOW_PID")
+    if not pid:
+        raise SystemExit("DEEPAI_WINDOW_PID not set and CDP unavailable")
+    x = X11()
+    hit = x.window_for_pid(int(pid))
+    if not hit:
+        raise SystemExit("no DeepAI Code window for pid %s" % pid)
+    return x, hit
+
+
+def x11_drive(cmd, arg=None):
+    x, (wid, wx, wy, ww, wh) = x11_window()
+    if cmd == "targets":
+        print(json.dumps({"title": "DeepAI Code", "window": hex(wid),
+                          "pid": os.environ.get("DEEPAI_WINDOW_PID")}))
+        return
+    if cmd == "esc":
+        x.focus(wid)
+        x.key(0xFF1B)
+        print("escaped")
+        return
+    if cmd == "send":
+        x.focus(wid)
+        # Activate the composer: click the composer area near the bottom.
+        x.click(wx + ww // 2, wy + wh - 90)
+        x.type(arg)
+        x.send(arg)
+        print("sent:", (arg or "")[:80])
+        return
+    raise SystemExit(__doc__)
+
+
 def main():
     if len(sys.argv) < 2:
         raise SystemExit(__doc__)
     cmd = sys.argv[1]
-    s = Session()
+    arg = sys.argv[2] if len(sys.argv) > 2 else None
+    try:
+        s = Session()
+    except Exception:
+        x11_drive(cmd, arg)
+        return
     try:
         if cmd == "eval":
-            print(json.dumps(s.eval(sys.argv[2]), indent=2)[:8000])
+            print(json.dumps(s.eval(arg), indent=2)[:8000])
         elif cmd == "text":
             print(s.eval("document.body.innerText") or "")
         elif cmd == "targets":
@@ -71,17 +275,16 @@ def main():
                    code="Escape", windowsVirtualKeyCode=27, nativeVirtualKeyCode=27)
             print("escaped")
         elif cmd == "send":
-            text = sys.argv[2]
             ok = s.eval(
                 "(() => {const el=document.querySelector('[contenteditable=\"true\"]');"
                 "if(!el) return 'no composer'; el.focus(); return el.className.slice(0,40);})()")
             print("composer:", ok)
-            s.call("Input.insertText", text=text)
+            s.call("Input.insertText", text=arg or "")
             s.call("Input.dispatchKeyEvent", type="keyDown", key="Enter",
                    code="Enter", windowsVirtualKeyCode=13, nativeVirtualKeyCode=13)
             s.call("Input.dispatchKeyEvent", type="keyUp", key="Enter",
                    code="Enter", windowsVirtualKeyCode=13, nativeVirtualKeyCode=13)
-            print("sent:", text[:80])
+            print("sent:", (arg or "")[:80])
         else:
             raise SystemExit(__doc__)
     finally:
