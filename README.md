@@ -6,8 +6,7 @@ Local OpenAI-compatible access to the DeepAI Code app's model transport. Clients
 
 Code lives here (`~/Projects/deepai-bridge`, symlinked as
 `~/.local/share/deepai-token-watcher` for older references). Runtime evidence
-stays in `~/.cache/deepai-transport/`; `attic/` holds the retired memory-scan
-watcher, text-only probes and manual launchers they replaced.
+stays in `~/.cache/deepai-transport/`.
 
 ## Units
 
