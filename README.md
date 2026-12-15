@@ -58,7 +58,7 @@ deepseek-only key and every other model 403s.
 | --- | --- |
 | `This model requires its assigned harness.` | Key was minted under a different instance. Re-pin and restart the app. |
 | `This harness cannot access this operation.` | Text-only key (`textCapability`) on a request carrying `tools`. Wrong key; never accept it. |
-| `Free daily Theos are not available right now.` | Provider quota. Nothing local to fix. |
+| `Free daily Theos are not available right now.` | Provider quota. Nothing local to fix — and it is *not* evidence the model is unusable: `_validate` returns `quota`, and quota-blocked models stay in `/v1/models` and in the client configs. |
 | `Model transport authentication required.` | Token unknown to this app instance (stale port/token pair). |
 
 ## State and evidence
