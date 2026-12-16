@@ -65,7 +65,7 @@ rotates independently; `BRIDGE_LOG=0` disables).
 ## Request log
 
 One JSONL line per request plus one per streamed response, with per-account
-attempts (`label`, status, class `ok|quota|overload|passthrough|
+attempts (`label`, status, class `ok|quota|overload|session_busy|passthrough|
 skipped_marked|transport_error`, ms, body snippet), tool names the client
 offered, `finish_reason`, emitted `tool_calls` (+`tool_calls_n`), `tool_outcome` (`emitted|silent|no_response|stream_error|aborted`), usage, status, latency, error.
 This is what turns a silent 400 / dead-key 401 / "the model never called my

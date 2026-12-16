@@ -179,6 +179,15 @@ fn is_overload(status: StatusCode, body: &[u8]) -> bool {
     OVERLOAD_WORDS.iter().any(|w| text.contains(w))
 }
 
+/// Per-account concurrency slot taken; another account likely has room.
+/// Transient, unlike overload: fail over without marking the account.
+fn is_session_busy(status: StatusCode, body: &[u8]) -> bool {
+    status.as_u16() == 409
+        && String::from_utf8_lossy(body)
+            .to_lowercase()
+            .contains("session_busy")
+}
+
 fn is_quota(status: StatusCode, body: &[u8]) -> bool {
     if status.as_u16() != 403 && status.as_u16() != 429 {
         return false;
@@ -553,6 +562,11 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
             if is_overload(status, &data) {
                 lg.attempt(&acc.label, status.as_u16(), "overload", ms(t0), Some(&msg));
                 st.mark_overload(&acc.label, &msg);
+                last = Some((status, ctype, data));
+                continue;
+            }
+            if is_session_busy(status, &data) {
+                lg.attempt(&acc.label, status.as_u16(), "session_busy", ms(t0), Some(&msg));
                 last = Some((status, ctype, data));
                 continue;
             }
