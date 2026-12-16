@@ -57,7 +57,32 @@ Env: `BRIDGE_ADDR` (default `127.0.0.1:8899`), `DEEPAI_ACCOUNTS_DIR`
 `BRIDGE_STRICT_TOOLS` (`1` for the 8798 instance), `BRIDGE_PIN_FILE`
 (default `~/.cache/deepai-transport/rust-bridge-pin.txt`; contents = label
 tried first among healthy accounts, loaded at startup, shown in `/health`
-as `pin`).
+as `pin`), `DEEPAI_UPSTREAM` (default `https://api2.deepai.org`; point it at
+a fake server to replay failures), `BRIDGE_LOG_FILE` (default
+`~/.cache/deepai-transport/bridge-<port>.jsonl`, one per service because each
+rotates independently; `BRIDGE_LOG=0` disables).
+
+## Request log
+
+One JSONL line per request plus one per streamed response, with per-account
+attempts (`label`, status, class `ok|quota|overload|passthrough|
+skipped_marked|transport_error`, ms, body snippet), tool names the client
+offered, `finish_reason`, emitted `tool_calls`, usage, status, latency, error.
+This is what turns a silent 400 / dead-key 401 / "the model never called my
+tool" into a single `jq` query. Rotates at 10 MB to `…jsonl.1`.
+
+Streamed responses get a `stream_end` line with `completed`/`aborted`/
+`stream_error` (in-band SSE error events are parsed, not just counted).
+`context_exceeded` is set whenever the bridge or upstream rejects on context/
+token limits, so "agent lost its context" is one `jq` filter. `catalog_stale`
+marks a stale-cache 200, `all_marked` a request that skipped every account.
+Non-request failures (bad account secret, state-file write) are `kind:"bridge"`
+lines; requests rejected before a handler are `route:"unhandled"`.
+
+Bodies are **off by default**: a chat body is the whole conversation,
+including tool results (file contents, command output). `BRIDGE_LOG_BODIES=1`
+adds redacted request/response bodies capped at 64 KiB. `api-key` is header-only
+and never written.
 
 Endpoints: `/health`, `/v1/health`, `/v1/models`, `/v1/models/{id}`,
 `/v1/chat/completions`. (`/v1/responses` not yet implemented — Python

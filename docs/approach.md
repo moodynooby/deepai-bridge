@@ -287,7 +287,7 @@ Replaces `tui.py` + keyd's `/accounts` view:
 | Capable-model probing | validated every model/key | none | Serves upstream catalog minus astra. Direct DAS1 keys passed premier-model tests; a scoped key would 403 mid-session (old failure mode) — now surfaced as upstream error + account failover. |
 | Catalog when upstream down | app `models.json`, then OpenCode config | stale cache only, else 502 | Needs a reachable account once. |
 | `/v1/responses` | forwarded to app gateway (native Responses API) | 404, not implemented | No current local client uses it (Hermes=`chat_completions`). |
-| Request logging | `requests.jsonl` per request | stderr journal only (health marks) | Observability regression, deliberate (no request bodies/prompt logging in Rust). |
+| Request logging | `requests.jsonl` per request | `bridge-<port>.jsonl` JSONL (metadata, attempts, tool names, errors, stream failures; bodies opt-in via `BRIDGE_LOG_BODIES=1`) | Bodies still off by default: opt-in only, capped, `api-key` never logged. |
 | Pin/preferred | keyd `/pin` + registry | pin file, first among healthy | Semantics preserved, minus registry persistence. |
 | Daily Theos check-in claim | done by the app itself (machine-proof nonce flow) | unchanged — vendor GUI still required to claim; bridge only *reads* balance | Neither bridge ever implemented the claim. |
 | App lifecycle mgmt | spawn/idle-close/stop-on-quota/adopt | none | GUI launches from the accounts app are unmanaged; irrelevant to serving. |

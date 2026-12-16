@@ -6,7 +6,7 @@
 //! `X-DeepAI-Code-Theos: <1..=10>` (426 lane_version_unsupported otherwise).
 
 use deepai_bridge::accounts::{self, Account};
-use deepai_bridge::sse;
+use deepai_bridge::{log, sse};
 use anyhow::Result;
 use chrono::Local;
 use axum::{
@@ -38,6 +38,7 @@ const OVERLOAD_WORDS: &[&str] = &[
 #[derive(Clone)]
 struct Config {
     listen: String,
+    upstream: String,
     lane: String,
     strict_tools: bool,
     accounts_dir: std::path::PathBuf,
@@ -96,6 +97,7 @@ impl Config {
         let home = std::env::var("HOME").unwrap_or_default();
         let mut cfg = Config {
             listen: env_or("BRIDGE_ADDR", "127.0.0.1:8899"),
+            upstream: env_or("DEEPAI_UPSTREAM", UPSTREAM),
             lane: env_or("DEEPAI_LANE", "10"),
             strict_tools: env_or("BRIDGE_STRICT_TOOLS", "0") == "1",
             accounts_dir: std::path::PathBuf::from(env_or(
@@ -193,18 +195,20 @@ fn upstream_model(model: &str) -> &str {
 impl AppState {
     fn upstream_req(&self, account: &Account, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         self.client
-            .request(method, format!("{UPSTREAM}{path}"))
+            .request(method, format!("{}{path}", self.cfg.upstream))
             .header("api-key", account.api_key())
             .header("X-DeepAI-Code-Theos", &self.cfg.lane)
             .header("Content-Type", "application/json")
     }
 
-    async fn catalog(&self) -> Result<Vec<Model>> {
+    /// Returns `(models, stale)`; `stale` means upstream failed and the
+    /// cached copy was served instead.
+    async fn catalog(&self) -> Result<(Vec<Model>, bool)> {
         {
             let guard = self.catalog.lock().await;
             if let Some((at, models)) = &*guard {
                 if at.elapsed() < Duration::from_secs(300) {
-                    return Ok(models.clone());
+                    return Ok((models.clone(), false));
                 }
             }
         }
@@ -218,7 +222,7 @@ impl AppState {
                         .and_then(|m| serde_json::from_value(m.clone()).ok())
                         .unwrap_or_default();
                     *self.catalog.lock().await = Some((Instant::now(), models.clone()));
-                    return Ok(models);
+                    return Ok((models, false));
                 }
                 Ok(resp) => {
                     let st = resp.status();
@@ -230,7 +234,7 @@ impl AppState {
         }
         // Stale cache beats failure.
         if let Some((_, models)) = &*self.catalog.lock().await {
-            return Ok(models.clone());
+            return Ok((models.clone(), true));
         }
         Err(anyhow::anyhow!("{}", last_err.unwrap_or_else(|| "no accounts".into())))
     }
@@ -238,12 +242,19 @@ impl AppState {
     fn save_health(&self, map: &HashMap<String, HealthRec>) {
         let path = &self.cfg.state_file;
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                log::warn("state_write", &format!("{}: {e}", parent.display()));
+            }
         }
         if let Ok(s) = serde_json::to_string(map) {
             let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, s).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
+            match std::fs::write(&tmp, s) {
+                Ok(()) => {
+                    if let Err(e) = std::fs::rename(&tmp, path) {
+                        log::warn("state_write", &format!("{}: {e}", path.display()));
+                    }
+                }
+                Err(e) => log::warn("state_write", &format!("{}: {e}", tmp.display())),
             }
         }
     }
@@ -336,7 +347,7 @@ fn iso(ts: i64) -> String {
 }
 
 async fn health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    let models = st.catalog().await.map(|m| m.len()).unwrap_or(0);
+    let models = st.catalog().await.map(|(m, _)| m.len()).unwrap_or(0);
     let now = now_epoch();
     let detail: Vec<Value> = {
         let map = st.health.lock().unwrap();
@@ -383,8 +394,12 @@ async fn health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 async fn list_models(State(st): State<Arc<AppState>>) -> Response {
-    match st.catalog().await {
-        Ok(models) => {
+    let mut lg = log::ReqLog::new("models");
+    let resp = match st.catalog().await {
+        Ok((models, stale)) => {
+            if stale {
+                lg.set("catalog_stale", true);
+            }
             let data: Vec<Value> = models
                 .iter()
                 .filter(|m| !UNAVAILABLE_MODELS.contains(&m.id.as_str()))
@@ -401,23 +416,41 @@ async fn list_models(State(st): State<Arc<AppState>>) -> Response {
                 .collect();
             (StatusCode::OK, Json(json!({"object": "list", "data": data}))).into_response()
         }
-        Err(e) => err_json(StatusCode::BAD_GATEWAY, &format!("catalog unavailable: {e}"), "deepai_transport_error"),
-    }
+        Err(e) => {
+            lg.set_error(&format!("catalog unavailable: {e}"));
+            err_json(StatusCode::BAD_GATEWAY, &format!("catalog unavailable: {e}"), "deepai_transport_error")
+        }
+    };
+    lg.done(resp)
 }
 
 async fn get_model(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    match st.catalog().await {
-        Ok(models) => match models.iter().find(|m| m.id == upstream_model(&id)) {
+    let mut lg = log::ReqLog::new("model");
+    lg.set("model", id.clone());
+    let resp = match st.catalog().await {
+        Ok((models, stale)) => {
+            if stale {
+                lg.set("catalog_stale", true);
+            }
+            match models.iter().find(|m| m.id == upstream_model(&id)) {
             Some(m) => Json(json!({
                 "id": m.id, "object": "model", "created": 0, "owned_by": "deepai",
                 "name": m.name.clone().unwrap_or_else(|| m.id.clone()),
                 "context_length": m.context_window.unwrap_or(200_000),
             }))
             .into_response(),
-            None => err_json(StatusCode::NOT_FOUND, &format!("model {id} not found"), "model_not_found"),
+            None => {
+                lg.set_error(&format!("model {id} not found"));
+                err_json(StatusCode::NOT_FOUND, &format!("model {id} not found"), "model_not_found")
+            }
+            }
         },
-        Err(e) => err_json(StatusCode::BAD_GATEWAY, &format!("catalog unavailable: {e}"), "deepai_transport_error"),
-    }
+        Err(e) => {
+            lg.set_error(&format!("catalog unavailable: {e}"));
+            err_json(StatusCode::BAD_GATEWAY, &format!("catalog unavailable: {e}"), "deepai_transport_error")
+        }
+    };
+    lg.done(resp)
 }
 
 fn passthrough(status: StatusCode, content_type: &str, body: Bytes) -> Response {
@@ -430,21 +463,33 @@ fn passthrough(status: StatusCode, content_type: &str, body: Bytes) -> Response 
 }
 
 async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    let mut lg = log::ReqLog::new("chat");
+    lg.set("bytes_in", body.len() as u64);
+    lg.set_input(&body);
     if body.len() > MAX_REQUEST_BYTES {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": {
-                "message": "This conversation exceeds the context window. Compact it to continue.",
-                "type": "context_length_exceeded", "code": "context_length_exceeded"}})),
-        )
-            .into_response();
+        lg.set_error("context_length_exceeded");
+        return lg.done(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {
+                    "message": "This conversation exceeds the context window. Compact it to continue.",
+                    "type": "context_length_exceeded", "code": "context_length_exceeded"}})),
+            )
+                .into_response(),
+        );
     }
     let mut payload: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
-        Err(_) => return err_json(StatusCode::BAD_REQUEST, "invalid JSON body", "invalid_request_error"),
+        Err(e) => {
+            lg.set_error(&format!("invalid JSON body: {e}"));
+            return lg.done(err_json(StatusCode::BAD_REQUEST, "invalid JSON body", "invalid_request_error"));
+        }
     };
     let stream = payload.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let model_in = payload.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    lg.set("model", model_in.clone());
+    lg.set("stream", stream);
+    lg.inspect_request(&payload);
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("model".into(), json!(upstream_model(&model_in)));
     }
@@ -452,27 +497,39 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
 
     if st.accounts.is_empty() {
         if st.cfg.strict_tools && has_tools {
-            return err_json(
+            lg.set_error("deepai_tool_key_unavailable");
+            return lg.done(err_json(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &format!("no tool-capable DeepAI key for model {model_in} (all accounts are quota-blocked or unavailable)"),
                 "deepai_tool_key_unavailable",
-            );
+            ));
         }
-        return err_json(StatusCode::SERVICE_UNAVAILABLE, "DeepAI Code transport unavailable (no accounts)", "deepai_transport_error");
+        lg.set_error("no accounts");
+        return lg.done(err_json(StatusCode::SERVICE_UNAVAILABLE, "DeepAI Code transport unavailable (no accounts)", "deepai_transport_error"));
     }
 
     let req_body = serde_json::to_vec(&payload).unwrap_or_else(|_| body.to_vec());
     let order = st.account_order();
+    if !order.is_empty() && order.iter().all(|a| st.marked_active(&a.label)) {
+        lg.set("all_marked", true);
+    }
     let mut last: Option<(StatusCode, String, Bytes)> = None;
     let mut last_err = String::new();
 
     for acc in order {
+        // Skip accounts currently marked quota/overload (dead for now).
+        if st.marked_active(&acc.label) {
+            lg.attempt_skipped(&acc.label);
+            continue;
+        }
         let req = st.upstream_req(acc, reqwest::Method::POST, "/deepai_code/chat/completions").body(req_body.clone());
         let _ = &headers; // client Authorization is local-only; upstream uses api-key
+        let t0 = Instant::now();
         let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {
                 last_err = format!("upstream error: {e}");
+                lg.attempt(&acc.label, 0, "transport_error", ms(t0), Some(&last_err));
                 continue;
             }
         };
@@ -488,11 +545,13 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
             let data = resp.bytes().await.unwrap_or_default();
             let msg = String::from_utf8_lossy(&data).into_owned();
             if is_quota(status, &data) {
+                lg.attempt(&acc.label, status.as_u16(), "quota", ms(t0), Some(&msg));
                 st.mark_quota(&acc.label, &msg);
                 last = Some((status, ctype, data));
                 continue;
             }
             if is_overload(status, &data) {
+                lg.attempt(&acc.label, status.as_u16(), "overload", ms(t0), Some(&msg));
                 st.mark_overload(&acc.label, &msg);
                 last = Some((status, ctype, data));
                 continue;
@@ -500,39 +559,78 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
             if status.is_server_error() {
                 st.mark_error(&acc.label, &msg);
             }
-            return passthrough(status, &ctype, data);
+            let class = if log::context_error(&msg) { "context" } else { "passthrough" };
+            lg.attempt(&acc.label, status.as_u16(), class, ms(t0), Some(&msg));
+            lg.set_error(&msg);
+            return lg.done(passthrough(status, &ctype, data));
         }
         st.clear_on_success(&acc.label);
+        lg.attempt(&acc.label, status.as_u16(), "ok", ms(t0), None);
 
         if stream && ctype.contains("text/event-stream") {
             let s = resp.bytes_stream().map(|r| r.map_err(|e| std::io::Error::other(e.to_string())));
-            let mut out = Response::new(Body::from_stream(s));
+            let tap = log::tap_stream(s, lg.id(), model_in.clone());
+            let mut out = Response::new(Body::from_stream(tap));
             *out.status_mut() = status;
             out.headers_mut().insert(axum::http::header::CONTENT_TYPE, ctype.parse().unwrap_or("text/event-stream".parse().unwrap()));
             out.headers_mut().insert(axum::http::header::CACHE_CONTROL, "no-cache".parse().unwrap());
-            return out;
+            return lg.done(out);
         }
 
         let data = resp.bytes().await.unwrap_or_default();
         if !stream && ctype.contains("text/event-stream") {
-            return passthrough(StatusCode::OK, "application/json", Bytes::from(sse::aggregate(&data)));
+            let agg = sse::aggregate(&data);
+            lg.completion(&agg);
+            return lg.done(passthrough(StatusCode::OK, "application/json", Bytes::from(agg)));
         }
-        return passthrough(status, &ctype, data);
+        lg.completion(&data);
+        return lg.done(passthrough(status, &ctype, data));
     }
 
     if let Some((status, ctype, data)) = last {
-        return passthrough(status, &ctype, data);
+        lg.set_error(&format!("all accounts failed; last {status}"));
+        return lg.done(passthrough(status, &ctype, data));
     }
-    err_json(StatusCode::BAD_GATEWAY, &if last_err.is_empty() { "DeepAI Code transport unavailable".into() } else { last_err }, "deepai_transport_error")
+    let msg = if last_err.is_empty() { "DeepAI Code transport unavailable".to_string() } else { last_err };
+    lg.set_error(&msg);
+    lg.done(err_json(StatusCode::BAD_GATEWAY, &msg, "deepai_transport_error"))
 }
 
-async fn not_found() -> Response {
-    err_json(StatusCode::NOT_FOUND, "unsupported path", "deepai_transport_error")
+fn ms(t: Instant) -> u64 {
+    t.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+/// Catches requests that never reach a handler (body/extractor rejections):
+/// those responses carry no `log::Logged` marker.
+async fn http_log(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let resp = next.run(req).await;
+    if resp.status().as_u16() >= 400 && resp.extensions().get::<log::Logged>().is_none() {
+        let mut lg = log::ReqLog::new("unhandled");
+        lg.set("path", path);
+        lg.set("method", method.as_str().to_string());
+        lg.set_error("rejected before handler");
+        return lg.done(resp);
+    }
+    resp
+}
+
+async fn not_found(uri: axum::http::Uri) -> Response {
+    let mut lg = log::ReqLog::new("not_found");
+    lg.set("path", uri.path().to_string());
+    lg.set_error("unsupported path");
+    lg.done(err_json(StatusCode::NOT_FOUND, "unsupported path", "deepai_transport_error"))
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cfg = Config::from_env();
+    // Before accounts load so secret/read failures reach the journal.
+    match log::init_from_env(&cfg.listen) {
+        Some((path, bodies)) => eprintln!("[bridge] log={path} bodies={bodies}"),
+        None => eprintln!("[bridge] log=disabled"),
+    }
     let home = std::path::PathBuf::from(env_or("HOME", ""));
     let accounts = accounts::load_all(&cfg.accounts_dir, &home);
     eprintln!(
@@ -567,6 +665,7 @@ async fn main() -> Result<()> {
         .route("/v1/models/{id}", get(get_model))
         .route("/v1/chat/completions", post(chat))
         .layer(axum::extract::DefaultBodyLimit::disable())
+        .layer(axum::middleware::from_fn(http_log))
         .fallback(not_found)
         .with_state(state.clone());
 

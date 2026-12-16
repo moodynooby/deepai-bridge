@@ -138,7 +138,10 @@ pub fn load_all(accounts_dir: &Path, home: &Path) -> Vec<Account> {
                 eprintln!("[accounts] loaded {label} from {}", path.display());
                 loaded.push(acc);
             }
-            Err(e) => eprintln!("[accounts] skip {label} ({}): {e:#}", path.display()),
+            Err(e) => {
+                eprintln!("[accounts] skip {label} ({}): {e:#}", path.display());
+                crate::log::warn("account_load", &format!("{label} ({}): {e:#}", path.display()));
+            }
         }
     }
     loaded
