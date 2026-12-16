@@ -210,11 +210,15 @@ client ──► 8798 (strict tools)┴─► axum ──► api2.deepai.org/dee
   `stream:true` → SSE streamed through; upstream-streams-but-client-doesn't
   → aggregated (`sse.rs` merges streamed tool-call deltas by index,
   preserves usage/finish reason) to one `chat.completion`.
-- **Failover + health state** (ported keyd semantics, whole-account scope):
-  round-robin start; on quota (403/429 + quota words) mark
+- **Parallel streams + failover + health state** (ported keyd semantics,
+  whole-account scope): upstream allows one in-flight request per account, so
+  the bridge tracks per-account slots and queues requests when all healthy
+  accounts are busy (`DEEPAI_QUEUE_TIMEOUT_SECONDS`, default 300).
+  round-robin start among free accounts; on quota (403/429 + quota words) mark
   `until = max(parsed reset, now + DEEPAI_QUOTA_MIN_SECONDS)`; on overload
   (503/529 + overload words — same word lists as Python) mark 12 h first /
-  6 h repeat strikes; persist to
+  6 h repeat strikes; `409 session_busy` retries/waits without marking;
+  persist to
   `~/.cache/deepai-transport/rust-bridge-state.json` (`BRIDGE_STATE_FILE`);
   success clears state+strikes and stamps `last_ok`; other 5xx mark
   `error` (5 min), 4xx client errors pass through unmarked. Marked

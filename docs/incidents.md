@@ -89,6 +89,12 @@ in-memory). Never a health mark: the account still serves models it owns. If
 every account says the model is missing, the last 400 is returned unchanged, so
 a genuinely bad model id still surfaces as such.
 
+If *every* account lacks the model, the request is retried once against
+`DEEPAI_FALLBACK_MODEL` (default `deepseek-v4.1-flash`, a cheaper DeepSeek) so
+the client still gets a completion instead of a 400; the log line carries
+`fallback_model`. The fallback pass ignores the requested model's deny marks
+(they are keyed per model) and is not repeated if it also fails.
+
 ## Diagnostic order when it breaks
 
 ```bash

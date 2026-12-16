@@ -37,9 +37,13 @@ client ──► deepai-bridge (127.0.0.1) ──► https://api2.deepai.org/dee
   model_not_found` ("not available on this endpoint") responses retry/wait for
   the next account. Model entitlement is per account, so a missing model skips
   that (account, model) pair for `DEEPAI_MODEL_DENY_SECONDS` (default 3600)
-  without benching the account for models it does serve; all accounts missing
-  the model returns the last upstream 400 unchanged. Other errors pass through
-  unchanged.
+  without benching the account for models it does serve. If every account
+  answers `model_not_found` (or is already skipped for that model), the request
+  is retried once with `DEEPAI_FALLBACK_MODEL` (default `deepseek-v4.1-flash`;
+  empty disables) and logged with `fallback_model`; the upstream answer for the
+  fallback model is returned. If the fallback is missing too, the last upstream
+  400 passes through (or a 400 `model_not_found` when all were skipped). Other
+  errors pass through unchanged.
 - Account health state (ported from keyd, persisted to
   `~/.cache/deepai-transport/rust-bridge-state.json`, `BRIDGE_STATE_FILE`
   overrides): quota mark benches ≥24h (or parsed reset time if later),
@@ -71,7 +75,8 @@ as `pin`), `DEEPAI_QUEUE_TIMEOUT_SECONDS` (default `300`; how long a request
 waits when all healthy accounts have an in-flight request; `0` disables
 waiting), `DEEPAI_MODEL_DENY_SECONDS` (default `3600`; how long an account
 that answered `model_not_found` for a model is skipped for that model),
-`DEEPAI_UPSTREAM` (default `https://api2.deepai.org`; point it at
+`DEEPAI_FALLBACK_MODEL` (default `deepseek-v4.1-flash`; retried once when all
+accounts lack the requested model; empty disables), `DEEPAI_UPSTREAM` (default `https://api2.deepai.org`; point it at
 a fake server to replay failures), `BRIDGE_LOG_FILE` (default
 `~/.cache/deepai-transport/bridge-<port>.jsonl`, one per service because each
 rotates independently; `BRIDGE_LOG=0` disables).

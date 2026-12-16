@@ -53,6 +53,9 @@ struct Config {
     /// stays skipped, so one account without the model's entitlement does not
     /// cost every request a failed attempt.
     model_deny_secs: i64,
+    /// Model id tried when the requested model is unavailable on every account.
+    /// Empty disables the fallback.
+    fallback_model: String,
 }
 
 /// Per-account health mark, mirroring keyd quota/overload state.
@@ -146,6 +149,7 @@ impl Config {
             pin_account: String::new(),
             queue_timeout_secs: env_i64("DEEPAI_QUEUE_TIMEOUT_SECONDS", 300),
             model_deny_secs: env_i64("DEEPAI_MODEL_DENY_SECONDS", 3600),
+            fallback_model: env_or("DEEPAI_FALLBACK_MODEL", "deepseek-v4.1-flash"),
         };
         let pin_file = cfg.pin_file.clone();
         if let Ok(s) = std::fs::read_to_string(&pin_file) {
@@ -597,7 +601,7 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
     lg.set("model", model_in.clone());
     lg.set("stream", stream);
     lg.inspect_request(&payload);
-    let up_model = upstream_model(&model_in);
+    let mut up_model = upstream_model(&model_in).to_string();
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("model".into(), json!(up_model));
     }
@@ -616,7 +620,7 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
         return lg.done(err_json(StatusCode::SERVICE_UNAVAILABLE, "DeepAI Code transport unavailable (no accounts)", "deepai_transport_error"));
     }
 
-    let req_body = serde_json::to_vec(&payload).unwrap_or_else(|_| body.to_vec());
+    let mut req_body = serde_json::to_vec(&payload).unwrap_or_else(|_| body.to_vec());
     let queue_timeout = Duration::from_secs(st.cfg.queue_timeout_secs.max(0) as u64);
     let deadline = Instant::now() + queue_timeout;
     let can_queue = !queue_timeout.is_zero();
@@ -629,7 +633,11 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
     let mut queue_timed_out = false;
     let mut saw_busy = false;
     let mut busy_until: HashMap<String, Instant> = HashMap::new();
+    let mut saw_model_missing = false;
+    let mut saw_other_failure = false;
+    let mut fallback_tried = false;
 
+    'requests: loop {
     loop {
         let order = st.account_order();
         if !all_marked_logged && !order.is_empty() && order.iter().all(|a| st.marked_active(&a.label)) {
@@ -647,7 +655,8 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
                 continue;
             }
             // This account previously answered model_not_found for this model.
-            if st.model_denied(&acc.label, up_model) {
+            if st.model_denied(&acc.label, &up_model) {
+                saw_model_missing = true;
                 if !attempted.contains(&acc.label) && skipped_logged.insert(format!("{}+model", acc.label)) {
                     lg.attempt(&acc.label, 0, "skipped_model_missing", 0, None);
                 }
@@ -672,6 +681,7 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
                 Err(e) => {
                     last_err = format!("upstream error: {e}");
                     lg.attempt(&acc.label, 0, "transport_error", ms(t0), Some(&last_err));
+                    saw_other_failure = true;
                     continue;
                 }
             };
@@ -690,24 +700,28 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
                     lg.attempt(&acc.label, status.as_u16(), "quota", ms(t0), Some(&msg));
                     st.mark_quota(&acc.label, &msg);
                     last = Some((status, ctype, data));
+                    saw_other_failure = true;
                     continue;
                 }
                 if is_overload(status, &data) {
                     lg.attempt(&acc.label, status.as_u16(), "overload", ms(t0), Some(&msg));
                     st.mark_overload(&acc.label, &msg);
                     last = Some((status, ctype, data));
+                    saw_other_failure = true;
                     continue;
                 }
                 if is_session_busy(status, &data) {
                     lg.attempt(&acc.label, status.as_u16(), "session_busy", ms(t0), Some(&msg));
                     last = Some((status, ctype, data));
                     busy_until.insert(acc.label.clone(), Instant::now() + Duration::from_secs(1));
+                    saw_other_failure = true;
                     any_busy = true;
                     continue;
                 }
                 if is_model_missing(status, &data) {
                     lg.attempt(&acc.label, status.as_u16(), "model_missing", ms(t0), Some(&msg));
-                    st.mark_model_missing(&acc.label, up_model);
+                    st.mark_model_missing(&acc.label, &up_model);
+                    saw_model_missing = true;
                     last = Some((status, ctype, data));
                     continue;
                 }
@@ -765,7 +779,7 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
             .min()
             .copied()
             .unwrap_or(deadline);
-        st.wait_for_slot(next_probe.min(deadline), &busy_until, up_model).await;
+        st.wait_for_slot(next_probe.min(deadline), &busy_until, &up_model).await;
     }
 
     if (queue_timed_out || (!can_queue && saw_busy)) && last.is_none() && last_err.is_empty() {
@@ -773,13 +787,45 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
         lg.set_error(msg);
         return lg.done(err_json(StatusCode::CONFLICT, msg, "session_busy"));
     }
+    let fb = st.cfg.fallback_model.trim();
+    let model_missing_only = saw_model_missing
+        && !saw_other_failure
+        && match &last {
+            Some((s, _, d)) => is_model_missing(*s, d),
+            None => last_err.is_empty(),
+        };
+    if !fallback_tried && model_missing_only && !fb.is_empty() && fb != up_model {
+        fallback_tried = true;
+        eprintln!("[fallback] requested={up_model} fallback={fb}");
+        lg.set("fallback_model", fb.to_string());
+        up_model = fb.to_string();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("model".into(), json!(up_model));
+        }
+        req_body = serde_json::to_vec(&payload).unwrap_or_else(|_| body.to_vec());
+        last = None;
+        last_err.clear();
+        attempted.clear();
+        skipped_logged.clear();
+        busy_until.clear();
+        saw_busy = false;
+        saw_other_failure = false;
+        queue_timed_out = false;
+        continue 'requests;
+    }
     if let Some((status, ctype, data)) = last {
         lg.set_error(&format!("all accounts failed; last {status}"));
         return lg.done(passthrough(status, &ctype, data));
     }
+    if model_missing_only && last_err.is_empty() {
+        let msg = format!("Model '{}' is not available on any account", model_in);
+        lg.set_error(&msg);
+        return lg.done(err_json(StatusCode::BAD_REQUEST, &msg, "model_not_found"));
+    }
     let msg = if last_err.is_empty() { "DeepAI Code transport unavailable".to_string() } else { last_err };
     lg.set_error(&msg);
-    lg.done(err_json(StatusCode::BAD_GATEWAY, &msg, "deepai_transport_error"))
+    return lg.done(err_json(StatusCode::BAD_GATEWAY, &msg, "deepai_transport_error"));
+    }
 }
 
 fn ms(t: Instant) -> u64 {
