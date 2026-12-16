@@ -27,9 +27,19 @@ client ──► deepai-bridge (127.0.0.1) ──► https://api2.deepai.org/dee
   `deepai/` stripped, tools/stream untouched. SSE streamed through when
   `stream:true`; SSE aggregated to one `chat.completion` when upstream
   streams but client asked `stream:false`.
-- Failover: accounts tried round-robin; quota (403/429 + quota words) and
-  overload (503/529 or overload words) responses retry the next account.
-  Other errors pass through unchanged.
+- Parallel streams: one in-flight request per account; a new request prefers a
+  free account (round-robin, pin first) and queues for the first freed account
+  if all healthy accounts are busy (`DEEPAI_QUEUE_TIMEOUT_SECONDS`, default
+  300; `0` = fail immediately with `409 session_busy`). The account slot is
+  held until the response body finishes or is dropped.
+- Failover: accounts tried round-robin; quota (403/429 + quota words),
+  overload (503/529 or overload words), `409 session_busy`, and `400
+  model_not_found` ("not available on this endpoint") responses retry/wait for
+  the next account. Model entitlement is per account, so a missing model skips
+  that (account, model) pair for `DEEPAI_MODEL_DENY_SECONDS` (default 3600)
+  without benching the account for models it does serve; all accounts missing
+  the model returns the last upstream 400 unchanged. Other errors pass through
+  unchanged.
 - Account health state (ported from keyd, persisted to
   `~/.cache/deepai-transport/rust-bridge-state.json`, `BRIDGE_STATE_FILE`
   overrides): quota mark benches ≥24h (or parsed reset time if later),
@@ -57,7 +67,11 @@ Env: `BRIDGE_ADDR` (default `127.0.0.1:8899`), `DEEPAI_ACCOUNTS_DIR`
 `BRIDGE_STRICT_TOOLS` (`1` for the 8798 instance), `BRIDGE_PIN_FILE`
 (default `~/.cache/deepai-transport/rust-bridge-pin.txt`; contents = label
 tried first among healthy accounts, loaded at startup, shown in `/health`
-as `pin`), `DEEPAI_UPSTREAM` (default `https://api2.deepai.org`; point it at
+as `pin`), `DEEPAI_QUEUE_TIMEOUT_SECONDS` (default `300`; how long a request
+waits when all healthy accounts have an in-flight request; `0` disables
+waiting), `DEEPAI_MODEL_DENY_SECONDS` (default `3600`; how long an account
+that answered `model_not_found` for a model is skipped for that model),
+`DEEPAI_UPSTREAM` (default `https://api2.deepai.org`; point it at
 a fake server to replay failures), `BRIDGE_LOG_FILE` (default
 `~/.cache/deepai-transport/bridge-<port>.jsonl`, one per service because each
 rotates independently; `BRIDGE_LOG=0` disables).
@@ -65,8 +79,8 @@ rotates independently; `BRIDGE_LOG=0` disables).
 ## Request log
 
 One JSONL line per request plus one per streamed response, with per-account
-attempts (`label`, status, class `ok|quota|overload|session_busy|passthrough|
-skipped_marked|transport_error`, ms, body snippet), tool names the client
+attempts (`label`, status, class `ok|quota|overload|session_busy|model_missing|
+passthrough|skipped_marked|skipped_model_missing|transport_error`, ms, body snippet), tool names the client
 offered, `finish_reason`, emitted `tool_calls` (+`tool_calls_n`), `tool_outcome` (`emitted|silent|no_response|stream_error|aborted`), usage, status, latency, error.
 This is what turns a silent 400 / dead-key 401 / "the model never called my
 tool" into a single `jq` query. Rotates at 10 MB to `…jsonl.1`.

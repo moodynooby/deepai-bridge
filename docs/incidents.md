@@ -75,6 +75,20 @@ cached per token so a new key re-probes. One key answers deepseek, cyber,
 claude, kimi and minimax concurrently; 31/31 catalog models probe 200. See
 `README.md`.
 
+## 2026-12-16 — 400 `Model '…' is not available on this endpoint.`
+
+Not a dead key and not a bridge bug: upstream model entitlement is **per
+account**. One account answers 200 for `deepseek-v4.1-flash-1214` while another
+answers 400 `model_not_found` for the same id in the same minute. The bridge
+first treated that 400 as passthrough, so whichever account round-robin picked
+decided whether the turn worked — the same model "randomly" failed.
+
+Fix: classify it as `model_missing`, fail over to the next account, and skip
+that (account, model) pair for `DEEPAI_MODEL_DENY_SECONDS` (default 1 h,
+in-memory). Never a health mark: the account still serves models it owns. If
+every account says the model is missing, the last 400 is returned unchanged, so
+a genuinely bad model id still surfaces as such.
+
 ## Diagnostic order when it breaks
 
 ```bash

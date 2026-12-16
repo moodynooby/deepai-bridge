@@ -20,11 +20,11 @@ use axum::{
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 const UPSTREAM: &str = "https://api2.deepai.org";
 const MAX_REQUEST_BYTES: usize = 32_000_000;
@@ -48,6 +48,11 @@ struct Config {
     state_file: std::path::PathBuf,
     pin_file: std::path::PathBuf,
     pin_account: String,
+    queue_timeout_secs: i64,
+    /// How long an (account, model) pair upstream called `model_not_found`
+    /// stays skipped, so one account without the model's entitlement does not
+    /// cost every request a failed attempt.
+    model_deny_secs: i64,
 }
 
 /// Per-account health mark, mirroring keyd quota/overload state.
@@ -73,6 +78,29 @@ struct AppState {
     catalog: Mutex<Option<(Instant, Vec<Model>)>>,
     counter: AtomicUsize,
     health: StdMutex<HashMap<String, HealthRec>>,
+    /// Accounts with one request currently in flight (upstream allows max 1).
+    in_flight: StdMutex<HashSet<String>>,
+    /// (account label, upstream model id) -> epoch until which that account is
+    /// assumed to lack the model. Entitlement is per account, so this is not a
+    /// health mark: the account keeps serving other models.
+    model_deny: StdMutex<HashMap<(String, String), i64>>,
+    slot_freed: Notify,
+}
+
+/// Holds an account's single in-flight slot; drop (including when a streamed
+/// response body is dropped) releases it and wakes queued requests.
+struct InFlightGuard {
+    state: Arc<AppState>,
+    label: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.state.in_flight.lock() {
+            set.remove(&self.label);
+        }
+        self.state.slot_freed.notify_waiters();
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -116,6 +144,8 @@ impl Config {
                 &format!("{home}/.cache/deepai-transport/rust-bridge-pin.txt"),
             )),
             pin_account: String::new(),
+            queue_timeout_secs: env_i64("DEEPAI_QUEUE_TIMEOUT_SECONDS", 300),
+            model_deny_secs: env_i64("DEEPAI_MODEL_DENY_SECONDS", 3600),
         };
         let pin_file = cfg.pin_file.clone();
         if let Ok(s) = std::fs::read_to_string(&pin_file) {
@@ -194,6 +224,16 @@ fn is_quota(status: StatusCode, body: &[u8]) -> bool {
     }
     let text = String::from_utf8_lossy(body).to_lowercase();
     QUOTA_WORDS.iter().any(|w| text.contains(w))
+}
+
+/// This account has no entitlement for the model (upstream answers 400
+/// model_not_found). Per account, not per bridge: fail over, do not mark.
+fn is_model_missing(status: StatusCode, body: &[u8]) -> bool {
+    if status.as_u16() != 400 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(body).to_lowercase();
+    text.contains("model_not_found") || text.contains("is not available on this endpoint")
 }
 
 /// Strip the external `deepai/` model prefix; bare upstream ids pass through.
@@ -328,6 +368,26 @@ impl AppState {
             .unwrap_or(false)
     }
 
+    fn model_denied(&self, label: &str, model: &str) -> bool {
+        let now = now_epoch();
+        let mut map = self.model_deny.lock().unwrap();
+        let key = (label.to_string(), model.to_string());
+        match map.get(&key) {
+            Some(&until) if until > now => true,
+            Some(_) => {
+                map.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn mark_model_missing(&self, label: &str, model: &str) {
+        let until = now_epoch() + self.cfg.model_deny_secs;
+        eprintln!("[health] model_not_found account={label} model={model} skip_until={until}");
+        self.model_deny.lock().unwrap().insert((label.to_string(), model.to_string()), until);
+    }
+
     fn account_order(&self) -> Vec<&Account> {
         if self.accounts.is_empty() {
             return Vec::new();
@@ -336,13 +396,50 @@ impl AppState {
         let rotated: Vec<&Account> = self.accounts.iter().cycle().skip(start).take(self.accounts.len()).collect();
         let (mut healthy, marked): (Vec<&Account>, Vec<&Account>) =
             rotated.into_iter().partition(|a| !self.marked_active(&a.label));
-        if !self.cfg.pin_account.is_empty() {
-            if let Some(pos) = healthy.iter().position(|a| a.label == self.cfg.pin_account) {
-                let pinned = healthy.remove(pos);
-                healthy.insert(0, pinned);
-            }
-        }
+        // Free accounts first, pin first among equals; busy accounts wait.
+        let busy = self.in_flight.lock().unwrap().clone();
+        let pin = &self.cfg.pin_account;
+        healthy.sort_by_key(|a| {
+            let is_pin = !pin.is_empty() && a.label == *pin;
+            (busy.contains(&a.label) as u8, if is_pin { 0 } else { 1 })
+        });
         if healthy.is_empty() { marked } else { [healthy, marked].concat() }
+    }
+
+    fn try_acquire(self: &Arc<Self>, label: &str) -> Option<InFlightGuard> {
+        if !self.in_flight.lock().unwrap().insert(label.to_string()) {
+            return None;
+        }
+        Some(InFlightGuard { state: Arc::clone(self), label: label.to_string() })
+    }
+
+    fn in_flight(&self, label: &str) -> bool {
+        self.in_flight.lock().unwrap().contains(label)
+    }
+
+    /// Wait until a healthy account is free (not in flight and not in this
+    /// request's session_busy cooldown), or until `deadline`.
+    async fn wait_for_slot(&self, deadline: Instant, blocked: &HashMap<String, Instant>, model: &str) {
+        let notified = self.slot_freed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let now = Instant::now();
+        let ready = {
+            let in_flight = self.in_flight.lock().unwrap().clone();
+            self.accounts.iter().any(|a| {
+                !self.marked_active(&a.label)
+                    && !self.model_denied(&a.label, model)
+                    && !in_flight.contains(&a.label)
+                    && !blocked.get(&a.label).is_some_and(|t| *t > now)
+            })
+        };
+        if ready {
+            return;
+        }
+        tokio::select! {
+            _ = &mut notified => {}
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+        }
     }
 }
 
@@ -387,6 +484,7 @@ async fn health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
                     "strikes": hits,
                     "last_error": message,
                     "last_ok": iso(last_ok),
+                    "in_flight": st.in_flight(&a.label),
                 })
             })
             .collect()
@@ -499,8 +597,9 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
     lg.set("model", model_in.clone());
     lg.set("stream", stream);
     lg.inspect_request(&payload);
+    let up_model = upstream_model(&model_in);
     if let Some(obj) = payload.as_object_mut() {
-        obj.insert("model".into(), json!(upstream_model(&model_in)));
+        obj.insert("model".into(), json!(up_model));
     }
     let has_tools = payload.get("tools").and_then(|t| t.as_array()).is_some_and(|a| !a.is_empty());
 
@@ -518,89 +617,162 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
     }
 
     let req_body = serde_json::to_vec(&payload).unwrap_or_else(|_| body.to_vec());
-    let order = st.account_order();
-    if !order.is_empty() && order.iter().all(|a| st.marked_active(&a.label)) {
-        lg.set("all_marked", true);
-    }
+    let queue_timeout = Duration::from_secs(st.cfg.queue_timeout_secs.max(0) as u64);
+    let deadline = Instant::now() + queue_timeout;
+    let can_queue = !queue_timeout.is_zero();
     let mut last: Option<(StatusCode, String, Bytes)> = None;
     let mut last_err = String::new();
+    let mut attempted: HashSet<String> = HashSet::new();
+    let mut skipped_logged: HashSet<String> = HashSet::new();
+    let mut all_marked_logged = false;
+    let mut queued = false;
+    let mut queue_timed_out = false;
+    let mut saw_busy = false;
+    let mut busy_until: HashMap<String, Instant> = HashMap::new();
 
-    for acc in order {
-        // Skip accounts currently marked quota/overload (dead for now).
-        if st.marked_active(&acc.label) {
-            lg.attempt_skipped(&acc.label);
-            continue;
+    loop {
+        let order = st.account_order();
+        if !all_marked_logged && !order.is_empty() && order.iter().all(|a| st.marked_active(&a.label)) {
+            lg.set("all_marked", true);
+            all_marked_logged = true;
         }
-        let req = st.upstream_req(acc, reqwest::Method::POST, "/deepai_code/chat/completions").body(req_body.clone());
-        let _ = &headers; // client Authorization is local-only; upstream uses api-key
-        let t0 = Instant::now();
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                last_err = format!("upstream error: {e}");
-                lg.attempt(&acc.label, 0, "transport_error", ms(t0), Some(&last_err));
-                continue;
-            }
-        };
-        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-        let ctype = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/json")
-            .to_string();
+        let mut any_busy = false;
 
-        if !status.is_success() {
+        for acc in order {
+            // Skip accounts currently marked quota/overload (dead for now).
+            if st.marked_active(&acc.label) {
+                if !attempted.contains(&acc.label) && skipped_logged.insert(acc.label.clone()) {
+                    lg.attempt_skipped(&acc.label);
+                }
+                continue;
+            }
+            // This account previously answered model_not_found for this model.
+            if st.model_denied(&acc.label, up_model) {
+                if !attempted.contains(&acc.label) && skipped_logged.insert(format!("{}+model", acc.label)) {
+                    lg.attempt(&acc.label, 0, "skipped_model_missing", 0, None);
+                }
+                continue;
+            }
+            // Upstream answered session_busy for this account: back off briefly.
+            if busy_until.get(&acc.label).is_some_and(|t| *t > Instant::now()) {
+                any_busy = true;
+                continue;
+            }
+            // Upstream allows one in-flight request per account; wait for a free account.
+            let Some(guard) = st.try_acquire(&acc.label) else {
+                any_busy = true;
+                continue;
+            };
+            attempted.insert(acc.label.clone());
+            let req = st.upstream_req(acc, reqwest::Method::POST, "/deepai_code/chat/completions").body(req_body.clone());
+            let _ = &headers; // client Authorization is local-only; upstream uses api-key
+            let t0 = Instant::now();
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("upstream error: {e}");
+                    lg.attempt(&acc.label, 0, "transport_error", ms(t0), Some(&last_err));
+                    continue;
+                }
+            };
+            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let ctype = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json")
+                .to_string();
+
+            if !status.is_success() {
+                let data = resp.bytes().await.unwrap_or_default();
+                let msg = String::from_utf8_lossy(&data).into_owned();
+                if is_quota(status, &data) {
+                    lg.attempt(&acc.label, status.as_u16(), "quota", ms(t0), Some(&msg));
+                    st.mark_quota(&acc.label, &msg);
+                    last = Some((status, ctype, data));
+                    continue;
+                }
+                if is_overload(status, &data) {
+                    lg.attempt(&acc.label, status.as_u16(), "overload", ms(t0), Some(&msg));
+                    st.mark_overload(&acc.label, &msg);
+                    last = Some((status, ctype, data));
+                    continue;
+                }
+                if is_session_busy(status, &data) {
+                    lg.attempt(&acc.label, status.as_u16(), "session_busy", ms(t0), Some(&msg));
+                    last = Some((status, ctype, data));
+                    busy_until.insert(acc.label.clone(), Instant::now() + Duration::from_secs(1));
+                    any_busy = true;
+                    continue;
+                }
+                if is_model_missing(status, &data) {
+                    lg.attempt(&acc.label, status.as_u16(), "model_missing", ms(t0), Some(&msg));
+                    st.mark_model_missing(&acc.label, up_model);
+                    last = Some((status, ctype, data));
+                    continue;
+                }
+                if status.is_server_error() {
+                    st.mark_error(&acc.label, &msg);
+                }
+                let class = if log::context_error(&msg) { "context" } else { "passthrough" };
+                lg.attempt(&acc.label, status.as_u16(), class, ms(t0), Some(&msg));
+                lg.set_error(&msg);
+                return lg.done(passthrough(status, &ctype, data));
+            }
+            st.clear_on_success(&acc.label);
+            lg.attempt(&acc.label, status.as_u16(), "ok", ms(t0), None);
+
+            if stream && ctype.contains("text/event-stream") {
+                let s = resp.bytes_stream().map(|r| r.map_err(|e| std::io::Error::other(e.to_string())));
+                let tap = log::tap_stream(s, lg.id(), model_in.clone(), lg.tools_offered());
+                // Keep the account slot held until the response body is dropped.
+                let tap = tap.map(move |item| {
+                    let _ = &guard;
+                    item
+                });
+                let mut out = Response::new(Body::from_stream(tap));
+                *out.status_mut() = status;
+                out.headers_mut().insert(axum::http::header::CONTENT_TYPE, ctype.parse().unwrap_or("text/event-stream".parse().unwrap()));
+                out.headers_mut().insert(axum::http::header::CACHE_CONTROL, "no-cache".parse().unwrap());
+                return lg.done(out);
+            }
+
             let data = resp.bytes().await.unwrap_or_default();
-            let msg = String::from_utf8_lossy(&data).into_owned();
-            if is_quota(status, &data) {
-                lg.attempt(&acc.label, status.as_u16(), "quota", ms(t0), Some(&msg));
-                st.mark_quota(&acc.label, &msg);
-                last = Some((status, ctype, data));
-                continue;
+            if !stream && ctype.contains("text/event-stream") {
+                let agg = sse::aggregate(&data);
+                lg.completion(&agg);
+                return lg.done(passthrough(StatusCode::OK, "application/json", Bytes::from(agg)));
             }
-            if is_overload(status, &data) {
-                lg.attempt(&acc.label, status.as_u16(), "overload", ms(t0), Some(&msg));
-                st.mark_overload(&acc.label, &msg);
-                last = Some((status, ctype, data));
-                continue;
-            }
-            if is_session_busy(status, &data) {
-                lg.attempt(&acc.label, status.as_u16(), "session_busy", ms(t0), Some(&msg));
-                last = Some((status, ctype, data));
-                continue;
-            }
-            if status.is_server_error() {
-                st.mark_error(&acc.label, &msg);
-            }
-            let class = if log::context_error(&msg) { "context" } else { "passthrough" };
-            lg.attempt(&acc.label, status.as_u16(), class, ms(t0), Some(&msg));
-            lg.set_error(&msg);
+            lg.completion(&data);
             return lg.done(passthrough(status, &ctype, data));
         }
-        st.clear_on_success(&acc.label);
-        lg.attempt(&acc.label, status.as_u16(), "ok", ms(t0), None);
 
-        if stream && ctype.contains("text/event-stream") {
-            let s = resp.bytes_stream().map(|r| r.map_err(|e| std::io::Error::other(e.to_string())));
-            let tap = log::tap_stream(s, lg.id(), model_in.clone(), lg.tools_offered());
-            let mut out = Response::new(Body::from_stream(tap));
-            *out.status_mut() = status;
-            out.headers_mut().insert(axum::http::header::CONTENT_TYPE, ctype.parse().unwrap_or("text/event-stream".parse().unwrap()));
-            out.headers_mut().insert(axum::http::header::CACHE_CONTROL, "no-cache".parse().unwrap());
-            return lg.done(out);
+        saw_busy |= any_busy;
+        if !any_busy || !can_queue {
+            break;
         }
-
-        let data = resp.bytes().await.unwrap_or_default();
-        if !stream && ctype.contains("text/event-stream") {
-            let agg = sse::aggregate(&data);
-            lg.completion(&agg);
-            return lg.done(passthrough(StatusCode::OK, "application/json", Bytes::from(agg)));
+        if Instant::now() >= deadline {
+            queue_timed_out = true;
+            break;
         }
-        lg.completion(&data);
-        return lg.done(passthrough(status, &ctype, data));
+        if !queued {
+            queued = true;
+            lg.set("queued", true);
+        }
+        let next_probe = busy_until
+            .values()
+            .filter(|t| **t > Instant::now())
+            .min()
+            .copied()
+            .unwrap_or(deadline);
+        st.wait_for_slot(next_probe.min(deadline), &busy_until, up_model).await;
     }
 
+    if (queue_timed_out || (!can_queue && saw_busy)) && last.is_none() && last_err.is_empty() {
+        let msg = "all accounts busy (one in-flight request per account); retry shortly";
+        lg.set_error(msg);
+        return lg.done(err_json(StatusCode::CONFLICT, msg, "session_busy"));
+    }
     if let Some((status, ctype, data)) = last {
         lg.set_error(&format!("all accounts failed; last {status}"));
         return lg.done(passthrough(status, &ctype, data));
@@ -669,6 +841,9 @@ async fn main() -> Result<()> {
         catalog: Mutex::new(None),
         counter: AtomicUsize::new(0),
         health: StdMutex::new(loaded_health),
+        in_flight: StdMutex::new(HashSet::new()),
+        model_deny: StdMutex::new(HashMap::new()),
+        slot_freed: Notify::new(),
     });
 
     let app = Router::new()
@@ -687,4 +862,17 @@ async fn main() -> Result<()> {
     eprintln!("[bridge] listening on {}", state.cfg.listen);
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_not_found_is_per_account_failure() {
+        let body = br#"{"error": {"message": "Model 'deepseek-v4.1-flash-1214' is not available on this endpoint.", "type": "model_not_found", "code": "model_not_found"}}"#;
+        assert!(is_model_missing(StatusCode::BAD_REQUEST, body));
+        assert!(!is_model_missing(StatusCode::NOT_FOUND, body));
+        assert!(!is_model_missing(StatusCode::BAD_REQUEST, br#"{"error":{"message":"bad request"}}"#));
+    }
 }
