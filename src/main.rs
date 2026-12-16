@@ -569,7 +569,7 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
 
         if stream && ctype.contains("text/event-stream") {
             let s = resp.bytes_stream().map(|r| r.map_err(|e| std::io::Error::other(e.to_string())));
-            let tap = log::tap_stream(s, lg.id(), model_in.clone());
+            let tap = log::tap_stream(s, lg.id(), model_in.clone(), lg.tools_offered());
             let mut out = Response::new(Body::from_stream(tap));
             *out.status_mut() = status;
             out.headers_mut().insert(axum::http::header::CONTENT_TYPE, ctype.parse().unwrap_or("text/event-stream".parse().unwrap()));

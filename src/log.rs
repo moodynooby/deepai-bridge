@@ -163,6 +163,7 @@ pub struct ReqLog {
     start: Instant,
     fields: Map<String, Value>,
     attempts: Vec<Value>,
+    tools_offered: usize,
     body_in: Value,
     body_out: Value,
 }
@@ -176,6 +177,7 @@ impl ReqLog {
             start: Instant::now(),
             fields: Map::new(),
             attempts: Vec::new(),
+            tools_offered: 0,
             body_in: Value::Null,
             body_out: Value::Null,
         }
@@ -183,6 +185,10 @@ impl ReqLog {
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    pub fn tools_offered(&self) -> usize {
+        self.tools_offered
     }
 
     pub fn set(&mut self, key: &str, value: impl Into<Value>) {
@@ -220,6 +226,11 @@ impl ReqLog {
             .unwrap_or(0);
         self.set("n_msgs", n_msgs as u64);
         self.set("n_tool_msgs", n_tool_msgs as u64);
+        self.tools_offered = payload
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .map(|t| t.len())
+            .unwrap_or(0);
         if let Some(choice) = payload.get("tool_choice") {
             self.set("tool_choice", choice.clone());
         }
@@ -278,13 +289,31 @@ impl ReqLog {
         if let Ok(v) = serde_json::from_slice::<Value>(data) {
             inspect_completion(&v, &mut self.fields);
         }
+        let emitted = self
+            .fields
+            .get("tool_calls")
+            .and_then(|t| t.as_array())
+            .is_some_and(|a| !a.is_empty());
+        if let Some(o) = tool_outcome(self.tools_offered, emitted, None) {
+            self.fields
+                .insert("tool_outcome".into(), Value::String(o.into()));
+        }
         self.body_out = body_value(data);
     }
 
     /// Record the response status and let drop write the line.
     pub fn done(mut self, mut resp: Response) -> Response {
         if self.on {
-            self.set("status", resp.status().as_u16() as u64);
+            let status = resp.status().as_u16();
+            self.set("status", status as u64);
+            // Error paths never reach completion(): classify here so a
+            // tools-offered request that died pre-model is one jq filter.
+            if status >= 400 && !self.fields.contains_key("tool_outcome") {
+                if let Some(o) = tool_outcome(self.tools_offered, false, Some("no_response")) {
+                    self.fields
+                        .insert("tool_outcome".into(), Value::String(o.into()));
+                }
+            }
             resp.extensions_mut().insert(Logged);
         }
         resp
@@ -323,6 +352,21 @@ impl Drop for ReqLog {
     }
 }
 
+/// One-field tool-call verdict for a request that offered tools: `emitted` (model called), `silent` (model answered in text), `no_response` (never reached a completion), or the stream failure kind. None when no tools were offered.
+fn tool_outcome(
+    offered: usize,
+    emitted: bool,
+    failure: Option<&'static str>,
+) -> Option<&'static str> {
+    if offered == 0 {
+        return None;
+    }
+    if let Some(f) = failure {
+        return Some(f);
+    }
+    Some(if emitted { "emitted" } else { "silent" })
+}
+
 fn inspect_completion(v: &Value, fields: &mut Map<String, Value>) {
     if let Some(choice) = v.get("choices").and_then(|c| c.get(0)) {
         if let Some(fr) = choice.get("finish_reason").and_then(|f| f.as_str()) {
@@ -341,6 +385,7 @@ fn inspect_completion(v: &Value, fields: &mut Map<String, Value>) {
             })
             .unwrap_or_default();
         if !names.is_empty() {
+            fields.insert("tool_calls_n".into(), Value::from(names.len()));
             fields.insert("tool_calls".into(), Value::Array(names));
         }
     }
@@ -357,6 +402,7 @@ pub struct Tap<S> {
     inner: Pin<Box<S>>,
     id: u64,
     model: String,
+    tools_offered: usize,
     start: Instant,
     buf: Vec<u8>,
     total: u64,
@@ -369,7 +415,7 @@ fn saw_marker(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-pub fn tap_stream<S>(stream: S, id: u64, model: String) -> Tap<S>
+pub fn tap_stream<S>(stream: S, id: u64, model: String, tools_offered: usize) -> Tap<S>
 where
     S: Stream<Item = Result<Bytes, std::io::Error>>,
 {
@@ -377,6 +423,7 @@ where
         inner: Box::pin(stream),
         id,
         model,
+        tools_offered,
         start: Instant::now(),
         buf: Vec::new(),
         total: 0,
@@ -457,6 +504,13 @@ impl<S> Drop for Tap<S> {
         let completed =
             stream_error.is_none() && (self.saw_done || line.get("finish_reason").is_some());
         line.insert("completed".into(), Value::Bool(completed));
+        let failure = if self.transport_error.is_some() || stream_error.is_some() {
+            Some("stream_error")
+        } else if !completed {
+            Some("aborted")
+        } else {
+            None
+        };
         match (&self.transport_error, stream_error) {
             (Some(e), _) => {
                 line.insert("error".into(), Value::String(e.clone()));
@@ -471,6 +525,10 @@ impl<S> Drop for Tap<S> {
                 line.insert("aborted".into(), Value::Bool(true));
             }
             _ => {}
+        }
+        let emitted = line.get("tool_calls").is_some();
+        if let Some(o) = tool_outcome(self.tools_offered, emitted, failure) {
+            line.insert("tool_outcome".into(), Value::String(o.into()));
         }
         emit(line);
     }
@@ -521,13 +579,28 @@ mod tests {
             Ok(Bytes::from_static(b"data: [DONE]\n\n")),
         ];
         let total: usize = items.iter().map(|b| b.as_ref().unwrap().len()).sum();
-        let mut tap = tap_stream(stream::iter(items), 7, "m".into());
+        let mut tap = tap_stream(stream::iter(items), 7, "m".into(), 1);
         while let Some(item) = tap.next().await {
             assert!(item.is_ok());
         }
         assert_eq!(tap.total as usize, total);
         assert_eq!(tap.buf.len(), total);
         assert!(!tap.truncated);
+    }
+
+    #[test]
+    fn tool_outcome_classifies() {
+        assert_eq!(tool_outcome(0, true, None), None);
+        assert_eq!(tool_outcome(3, true, None), Some("emitted"));
+        assert_eq!(tool_outcome(3, false, None), Some("silent"));
+        assert_eq!(
+            tool_outcome(3, true, Some("stream_error")),
+            Some("stream_error")
+        );
+        assert_eq!(
+            tool_outcome(3, false, Some("no_response")),
+            Some("no_response")
+        );
     }
 
     #[test]
