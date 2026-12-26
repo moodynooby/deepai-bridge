@@ -1819,7 +1819,30 @@ function renderProfiles() {
     const labelJs = esc(p.label);
 
     let acctHtml = '';
-    if (acct) {
+    const hasAccountData = acct && (acct.has_account !== false && (acct.signed_in || acct.username || acct.allowance_enabled || p.port_live));
+    if (acct && !hasAccountData) {
+      const offlineReason = !p.port_live
+        ? 'Server is stopped — account status unavailable.'
+        : 'WebSocket disconnected — account status unavailable.';
+      acctHtml = `
+        <div class="acct-box">
+          <div class="acct-top">
+            <div class="acct-user">
+              <span class="muted">${esc(offlineReason)}</span>
+            </div>
+          </div>
+          ${acct.last_error ? `
+            <div class="alert-inline">
+              <span>Last error: ${esc(acct.last_error)}</span>
+            </div>` : ''}
+          ${hasMark ? `
+            <div class="alert-inline amber" style="align-items:center;justify-content:space-between;flex-wrap:wrap;">
+              <span>Bridge mark: <strong>${esc(acct.health_state)}</strong> (strikes: ${acct.health_strikes}${fmtEpochUntil(acct.health_until) ? `, until: ${esc(fmtEpochUntil(acct.health_until))}` : ''})</span>
+              <button type="button" class="btn btn-xs" onclick="postAction('/api/profiles/${labelEnc}/clear-marks', undefined, this)">Clear Marks</button>
+            </div>` : ''}
+        </div>
+      `;
+    } else if (acct) {
       const planText = acct.is_pro ? 'Pro' : (acct.plan ? acct.plan[0].toUpperCase() + acct.plan.slice(1) : 'Free');
       const bal = parseNum(acct.balance);
       const granted = parseNum(acct.granted);

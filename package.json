@@ -8,7 +8,8 @@
     "control": "bun run src/bin/deepai-control.ts",
     "test": "bun test",
     "build": "mkdir -p dist && bun build --compile src/bin/deepai-bridge.ts --outfile dist/deepai-orch-bridge && bun build --compile src/bin/deepai-acp.ts --outfile dist/deepai-acp && bun build --compile src/bin/deepai-control.ts --outfile dist/deepai-control",
-    "typecheck": "bun check"
+    "typecheck": "bun check",
+    "deploy": "bash scripts/deploy.sh"
   },
   "dependencies": {
     "gpt-tokenizer": "^4.1.2"

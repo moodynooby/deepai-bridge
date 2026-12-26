@@ -31,22 +31,19 @@ const execFileAsync = promisify(execFile);
 export async function buildControlState(ctx: ServerContext) {
   const profiles = discoverProfiles(ctx.cfg);
   const pinnedActive = readActiveProfile(ctx.cfg);
-  const active = pinnedActive ?? {
-    label: "default",
-    base_dir: ctx.cfg.defaultBaseDir,
-    port: 3773,
-  };
   const { models } = loadUnionModels(ctx.cfg, profiles);
   const healthSnap = await ctx.pool.probeHealth(models.length);
 
-  const accounts_by_label: Record<string, unknown> = {};
+  const accounts_by_label: Record<string, Record<string, unknown>> = {};
   for (const item of healthSnap.profiles) {
     const label = String(item.label ?? "");
-    const acct = (item.account as Record<string, unknown> | null) ?? {};
+    const rawAcct = item.account as Record<string, unknown> | null | undefined;
+    const acct = rawAcct ?? {};
     const st = (acct.status as Record<string, unknown> | undefined) ?? {};
     const al = (st.allowance as Record<string, unknown> | undefined) ?? {};
     const hs = (acct.historySync as Record<string, unknown> | undefined) ?? {};
     accounts_by_label[label] = {
+      has_account: Boolean(rawAcct),
       signed_in: Boolean(st.signedIn),
       username: String(st.username ?? ""),
       account_id: String(st.accountId ?? ""),
@@ -82,6 +79,23 @@ export async function buildControlState(ctx: ServerContext) {
       model_count: readProfileModels(p.baseDir).length,
     })),
   );
+
+  const autoFirst =
+    profileEntries.find((p) => Boolean(accounts_by_label[p.label]?.ws_connected)) ??
+    profileEntries.find((p) => p.port_live) ??
+    profileEntries[0];
+
+  const active = pinnedActive ?? (autoFirst
+    ? {
+        label: autoFirst.label,
+        base_dir: autoFirst.base_dir,
+        port: autoFirst.port,
+      }
+    : {
+        label: "default",
+        base_dir: ctx.cfg.defaultBaseDir,
+        port: 3773,
+      });
 
   return {
     active,
