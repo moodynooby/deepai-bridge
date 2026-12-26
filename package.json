@@ -1,0 +1,22 @@
+{
+  "name": "deepai-bridge",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "bun run src/bin/deepai-bridge.ts",
+    "acp": "bun run src/bin/deepai-acp.ts",
+    "control": "bun run src/bin/deepai-control.ts",
+    "test": "bun test",
+    "build": "mkdir -p dist && bun build --compile src/bin/deepai-bridge.ts --outfile dist/deepai-orch-bridge && bun build --compile src/bin/deepai-acp.ts --outfile dist/deepai-acp && bun build --compile src/bin/deepai-control.ts --outfile dist/deepai-control",
+    "typecheck": "bun check"
+  },
+  "dependencies": {
+    "gpt-tokenizer": "^4.1.2"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^7.1.2"
+  }
+}

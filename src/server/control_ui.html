@@ -572,7 +572,7 @@
   /* Inputs & selects */
   .input-wrap { position: relative; display: flex; align-items: center; }
   .input-wrap .icon { position: absolute; left: 10px; color: var(--muted); pointer-events: none; }
-  input[type="text"], input[type="search"], select {
+  input[type="text"], input[type="search"], input[type="number"], select, textarea {
     background: var(--surface);
     color: var(--text);
     border: 1px solid var(--border);
@@ -584,11 +584,26 @@
     transition: border-color 0.14s ease, box-shadow 0.14s ease;
   }
   .input-wrap input { padding-left: 31px; }
-  input[type="text"]:focus, input[type="search"]:focus, select:focus {
+  input[type="text"]:focus, input[type="search"]:focus, input[type="number"]:focus, select:focus, textarea:focus {
     outline: none;
     border-color: var(--accent);
     box-shadow: 0 0 0 3px var(--accent-soft);
   }
+  textarea { width: 100%; resize: vertical; background: var(--bg); line-height: 1.45; }
+  .pg-card { padding: 16px; display: grid; gap: 12px; }
+  .pg-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .pg-row label { font-size: 12.5px; font-weight: 600; color: var(--text-2); }
+  .pg-row input { flex: 1; min-width: 220px; }
+  .config-grid {
+    padding: 16px;
+    display: grid;
+    gap: 14px;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+  .config-toggles { display: flex; gap: 16px; align-items: center; padding-top: 20px; flex-wrap: wrap; }
+  .config-toggles label { display: flex; gap: 6px; align-items: center; cursor: pointer; font-weight: 500; }
+  .config-span { grid-column: 1 / -1; }
+  .denied-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
 
   /* Profiles grid */
   .profiles-grid {
@@ -1017,6 +1032,14 @@
         Models
         <span class="tab-count" id="tab-count-models">—</span>
       </button>
+      <button type="button" class="tab" role="tab" id="tab-playground" aria-selected="false" aria-controls="panel-playground" onclick="switchTab('playground')">
+        <svg class="icon sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+        Playground
+      </button>
+      <button type="button" class="tab" role="tab" id="tab-config" aria-selected="false" aria-controls="panel-config" onclick="switchTab('config')">
+        <svg class="icon sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        Config
+      </button>
       <button type="button" class="tab" role="tab" id="tab-logs" aria-selected="false" aria-controls="panel-logs" onclick="switchTab('logs')">
         <svg class="icon sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
         Logs
@@ -1040,8 +1063,8 @@
               <span class="pill" id="bridge-mode-pill" hidden></span>
             </div>
             <div class="bridge-meta">
-              <button type="button" class="btn btn-xs btn-ghost mono" style="padding:1px 5px;" onclick="copyText('http://127.0.0.1:8899/v1', 'Copied OpenAI base URL')" title="Copy OpenAI-compatible base URL">
-                http://127.0.0.1:8899/v1
+              <button type="button" id="bridge-url-btn" class="btn btn-xs btn-ghost mono" style="padding:1px 5px;" onclick="copyBridgeUrl()" title="Copy OpenAI-compatible base URL">
+                /v1
               </button>
               <span>Service: <strong id="bridge-svc">—</strong></span>
               <span>WS: <strong id="bridge-ws">—</strong></span>
@@ -1065,6 +1088,13 @@
         <div class="alert-inline" id="bridge-error" hidden role="alert">
           <svg class="icon sm" viewBox="0 0 24 24" style="margin-top:1px;" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
           <span id="bridge-error-text"></span>
+        </div>
+        <div class="alert-inline amber" id="denied-models-box" hidden>
+          <svg class="icon sm" viewBox="0 0 24 24" style="margin-top:1px;" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          <div style="flex:1;min-width:0;">
+            <strong>Temporarily denied models</strong>
+            <div class="denied-list" id="denied-models-list"></div>
+          </div>
         </div>
       </div>
 
@@ -1147,7 +1177,7 @@
 
     <div>
       <div class="section-head">
-        <h2>Request Journal <span class="pill num" id="act-shown-count">0</span></h2>
+        <h2>Request Journal <span class="pill num" id="act-shown-count">0</span> <span class="pill" id="sse-pill">SSE connecting…</span></h2>
         <div class="section-tools">
           <div class="input-wrap">
             <svg class="icon sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
@@ -1214,6 +1244,59 @@
           <tr><td colspan="4" class="empty">Loading models…</td></tr>
         </tbody>
       </table>
+    </div>
+  </section>
+
+  <!-- TAB: PLAYGROUND -->
+  <section class="tabpanel" id="panel-playground" role="tabpanel" aria-labelledby="tab-playground" hidden>
+    <div class="section-head" style="margin-bottom:0;">
+      <h2>Prompt Playground</h2>
+      <span class="field-hint">Press <kbd>Ctrl</kbd>+<kbd>Enter</kbd> to send</span>
+    </div>
+    <div class="card pg-card">
+      <div class="pg-row">
+        <label for="pg-model">Model</label>
+        <input id="pg-model" type="text" list="pg-model-list" placeholder="Select or type a model ID…" autocomplete="off">
+        <datalist id="pg-model-list"></datalist>
+        <button type="button" class="btn btn-danger" id="pg-stop" onclick="stopPlayground()" hidden>Stop</button>
+        <button type="button" class="btn btn-primary" id="pg-send" onclick="runPlayground()">Send Prompt</button>
+      </div>
+      <textarea id="pg-prompt" rows="4" placeholder="Type a quick test prompt to verify a live profile &amp; model…"></textarea>
+      <div id="pg-meta" class="mono" style="font-size:12px;color:var(--text-2);"></div>
+      <pre class="code-box" id="pg-out" style="max-height:48vh;">Response will appear here…</pre>
+    </div>
+  </section>
+
+  <!-- TAB: CONFIG -->
+  <section class="tabpanel" id="panel-config" role="tabpanel" aria-labelledby="tab-config" hidden>
+    <div class="section-head" style="margin-bottom:0;">
+      <h2>Hot-Reload Config <span class="pill violet">No restart required</span> <span class="pill amber" id="cfg-dirty-pill" hidden>Unsaved changes</span></h2>
+      <div class="section-tools">
+        <button type="button" class="btn btn-sm" onclick="loadConfigForm()">Reload</button>
+        <button type="button" class="btn btn-sm btn-primary" id="cfg-save-btn" onclick="saveConfigForm()">Save &amp; Apply</button>
+      </div>
+    </div>
+    <div class="card config-grid" id="config-form">
+      <div class="field"><label for="cfg-default-model">Default Model</label><input id="cfg-default-model" type="text" list="pg-model-list"></div>
+      <div class="field"><label for="cfg-fallback-model">Fallback Model</label><input id="cfg-fallback-model" type="text" list="pg-model-list"></div>
+      <div class="field"><label for="cfg-runtime-mode">Runtime Mode</label><input id="cfg-runtime-mode" type="text"></div>
+      <div class="field"><label for="cfg-concurrency">Max Concurrency / Profile</label><input id="cfg-concurrency" type="number" min="1" max="32"></div>
+      <div class="field"><label for="cfg-model-deny">Model Deny TTL (sec)</label><input id="cfg-model-deny" type="number" min="0"></div>
+      <div class="field"><label for="cfg-queue-timeout">Queue Timeout (sec)</label><input id="cfg-queue-timeout" type="number" min="0"></div>
+      <div class="field"><label for="cfg-cors">CORS Origin</label><input id="cfg-cors" type="text"></div>
+      <div class="field config-toggles">
+        <label><input id="cfg-strict-tools" type="checkbox"> strict_tools</label>
+        <label><input id="cfg-log-bodies" type="checkbox"> log_bodies</label>
+      </div>
+      <div class="field config-span">
+        <label for="cfg-aliases">Model Aliases (JSON map: <span class="mono">{"gpt-4o": "deepseek-v4.1-flash"}</span>)</label>
+        <textarea id="cfg-aliases" rows="4" class="mono" spellcheck="false"></textarea>
+        <div class="alert-inline" id="cfg-aliases-err" hidden role="alert"></div>
+      </div>
+      <div class="field config-span">
+        <label for="cfg-blocked">Blocked Models (comma-separated)</label>
+        <input id="cfg-blocked" type="text" class="mono">
+      </div>
     </div>
   </section>
 
@@ -1417,18 +1500,50 @@ function cycleTheme() {
 }
 
 // Tabs
-const TAB_ORDER = ['overview', 'activity', 'models', 'logs'];
-function switchTab(name) {
+const TAB_ORDER = ['overview', 'activity', 'models', 'playground', 'config', 'logs'];
+let pgAbort = null;
+let configLoaded = false;
+let configSnapshot = '';
+
+function switchTab(name, updateHash = true) {
   if (!TAB_ORDER.includes(name)) name = 'overview';
   activeTab = name;
   for (const t of TAB_ORDER) {
     document.getElementById(`tab-${t}`).setAttribute('aria-selected', String(t === name));
     document.getElementById(`panel-${t}`).hidden = t !== name;
   }
+  if (updateHash && location.hash !== `#${name}`) {
+    try { history.replaceState(null, '', `#${name}`); } catch {}
+  }
   if (name === 'activity') loadJournal();
   if (name === 'models') loadModels();
+  if (name === 'playground') {
+    if (!modelsData) loadModels();
+    if (!configLoaded) loadConfigForm();
+  }
+  if (name === 'config') {
+    if (!modelsData) loadModels();
+    loadConfigForm();
+  }
   if (name === 'logs') loadLogs();
 }
+
+document.querySelector('[role="tablist"]').addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') return;
+  const idx = TAB_ORDER.indexOf(activeTab);
+  if (idx < 0) return;
+  e.preventDefault();
+  const next = e.key === 'Home' ? 0
+    : e.key === 'End' ? TAB_ORDER.length - 1
+    : (idx + (e.key === 'ArrowRight' ? 1 : -1) + TAB_ORDER.length) % TAB_ORDER.length;
+  const name = TAB_ORDER[next];
+  switchTab(name);
+  document.getElementById(`tab-${name}`).focus();
+});
+window.addEventListener('hashchange', () => {
+  const h = location.hash.replace(/^#/, '');
+  if (TAB_ORDER.includes(h) && h !== activeTab) switchTab(h, false);
+});
 
 // Utilities
 function esc(s) {
@@ -1473,6 +1588,15 @@ function fmtUntil(isoStr) {
   if (h >= 24) return `resets in ${Math.floor(h / 24)}d ${h % 24}h`;
   if (h > 0) return `resets in ${h}h ${m}m`;
   return `resets in ${Math.max(1, m)}m`;
+}
+function fmtEpochUntil(val) {
+  const sec = Number(val);
+  if (!Number.isFinite(sec) || sec <= 0) return '';
+  const diff = Math.floor(sec - Date.now() / 1000);
+  if (diff <= 0) return 'expired';
+  if (diff < 60) return `in ${diff}s (${fmtClock(sec)})`;
+  if (diff < 3600) return `in ${Math.ceil(diff / 60)}m (${fmtClock(sec)})`;
+  return `in ${Math.floor(diff / 3600)}h ${Math.floor((diff % 3600) / 60)}m`;
 }
 function fmtClock(unixSec) {
   if (!unixSec) return '—';
@@ -1544,6 +1668,10 @@ async function api(path, opts = {}) {
   return data;
 }
 
+const BRIDGE_API_BASE = `${location.origin || 'http://127.0.0.1:8899'}/v1`;
+const bridgeUrlBtn = document.getElementById('bridge-url-btn');
+if (bridgeUrlBtn) bridgeUrlBtn.textContent = BRIDGE_API_BASE;
+function copyBridgeUrl() { copyText(BRIDGE_API_BASE, 'Copied OpenAI base URL'); }
 document.getElementById('subtitle-port').textContent = `${location.host || '127.0.0.1:8898'} · local console`;
 
 // Polling
@@ -1622,6 +1750,18 @@ function render(data) {
   const errBox = document.getElementById('bridge-error');
   if (h.error) { document.getElementById('bridge-error-text').textContent = h.error; errBox.hidden = false; }
   else errBox.hidden = true;
+
+  const denied = Array.isArray(h.denied_models) ? h.denied_models : [];
+  const deniedBox = document.getElementById('denied-models-box');
+  if (denied.length) {
+    document.getElementById('denied-models-list').innerHTML = denied.map(d => {
+      const ttl = fmtEpochUntil(d.until);
+      return `<span class="pill amber mono">${esc(d.label)} · ${esc(d.model)}${ttl ? ` (${esc(ttl)})` : ''}</span>`;
+    }).join('');
+    deniedBox.hidden = false;
+  } else {
+    deniedBox.hidden = true;
+  }
 
   const pinned = Boolean(data.pinned);
   document.getElementById('kpi-active').textContent = pinned ? active.label : 'Auto';
@@ -1738,7 +1878,7 @@ function renderProfiles() {
 
           ${hasMark ? `
             <div class="alert-inline amber" style="align-items:center;justify-content:space-between;flex-wrap:wrap;">
-              <span>Bridge mark: <strong>${esc(acct.health_state)}</strong> (strikes: ${acct.health_strikes}, until: ${esc(acct.health_until || '—')})</span>
+              <span>Bridge mark: <strong>${esc(acct.health_state)}</strong> (strikes: ${acct.health_strikes}${fmtEpochUntil(acct.health_until) ? `, until: ${esc(fmtEpochUntil(acct.health_until))}` : ''})</span>
               <button type="button" class="btn btn-xs" onclick="postAction('/api/profiles/${labelEnc}/clear-marks', undefined, this)">Clear Marks</button>
             </div>` : ''}
         </div>
@@ -1758,7 +1898,7 @@ function renderProfiles() {
             ${isActive ? `<span class="pill accent">${pinned ? 'PINNED' : 'AUTO FIRST'}</span>` : ''}
             ${p.port_live ? '<span class="pill green">LIVE</span>' : '<span class="pill">STOPPED</span>'}
             ${wsPill}
-            ${acct && acct.in_flight ? '<span class="pill violet"><span class="dot violet pulse"></span>BUSY</span>' : ''}
+            ${acct && acct.in_flight ? `<span class="pill violet"><span class="dot violet pulse"></span>BUSY${acct.in_flight_count > 1 ? ` (${acct.in_flight_count})` : ''}</span>` : ''}
             ${hasMark ? `<span class="pill amber">${esc(acct.health_state)}</span>` : ''}
           </div>
           <div class="profile-chips">
@@ -1923,8 +2063,23 @@ async function loadModels() {
     document.getElementById('models-count-pill').textContent = String(count);
     document.getElementById('tab-count-models').textContent = String(count);
     const srcPill = document.getElementById('models-source-pill');
-    srcPill.textContent = modelsData.source === 'bridge' ? 'live from bridge' : 'local models.json';
-    srcPill.className = `pill ${modelsData.source === 'bridge' ? 'green' : 'amber'}`;
+    const src = modelsData.source || 'union';
+    if (src === 'bridge') {
+      srcPill.textContent = 'live from bridge';
+      srcPill.className = 'pill green';
+    } else if (src === 'union') {
+      srcPill.textContent = 'union (live)';
+      srcPill.className = 'pill green';
+    } else {
+      srcPill.textContent = 'local models.json';
+      srcPill.className = 'pill amber';
+    }
+    const dl = document.getElementById('pg-model-list');
+    if (dl) {
+      dl.innerHTML = (modelsData.models || [])
+        .map(m => `<option value="${esc(m.id || '')}"></option>`)
+        .join('');
+    }
     renderModels();
   } catch (e) {
     document.getElementById('models-tbody').innerHTML =
@@ -2158,8 +2313,187 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'r' || e.key === 'R') { e.preventDefault(); refreshCurrent(true); }
 });
 
-refreshCurrent(false);
+function configFormValue() {
+  return JSON.stringify({
+    defaultModel: document.getElementById('cfg-default-model').value.trim(),
+    fallbackModel: document.getElementById('cfg-fallback-model').value.trim(),
+    runtimeMode: document.getElementById('cfg-runtime-mode').value.trim(),
+    maxConcurrencyPerProfile: Number(document.getElementById('cfg-concurrency').value || 1),
+    modelDenySeconds: Number(document.getElementById('cfg-model-deny').value || 0),
+    queueTimeoutSeconds: Number(document.getElementById('cfg-queue-timeout').value || 0),
+    corsOrigin: document.getElementById('cfg-cors').value.trim() || '*',
+    strictTools: document.getElementById('cfg-strict-tools').checked,
+    logBodies: document.getElementById('cfg-log-bodies').checked,
+    aliasesRaw: (document.getElementById('cfg-aliases').value || '{}').trim(),
+    blockedRaw: (document.getElementById('cfg-blocked').value || '').trim(),
+  });
+}
+
+function updateConfigDirty() {
+  const dirtyPill = document.getElementById('cfg-dirty-pill');
+  if (dirtyPill) dirtyPill.hidden = !configLoaded || configFormValue() === configSnapshot;
+  const errEl = document.getElementById('cfg-aliases-err');
+  if (errEl) {
+    try {
+      const parsed = JSON.parse((document.getElementById('cfg-aliases').value || '{}').trim());
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        errEl.textContent = 'Model aliases must be a JSON object, e.g. {"gpt-4o": "deepseek-v4.1-flash"}';
+        errEl.hidden = false;
+      } else {
+        errEl.hidden = true;
+      }
+    } catch (e) {
+      errEl.textContent = 'Invalid JSON: ' + (e.message || e);
+      errEl.hidden = false;
+    }
+  }
+}
+
+document.getElementById('config-form').addEventListener('input', updateConfigDirty);
+document.getElementById('config-form').addEventListener('change', updateConfigDirty);
+
+async function loadConfigForm() {
+  try {
+    const cfg = await api('/api/config');
+    document.getElementById('cfg-default-model').value = cfg.defaultModel || '';
+    document.getElementById('cfg-fallback-model').value = cfg.fallbackModel || '';
+    document.getElementById('cfg-runtime-mode').value = cfg.runtimeMode || 'full-access';
+    document.getElementById('cfg-concurrency').value = String(cfg.maxConcurrencyPerProfile || 1);
+    document.getElementById('cfg-model-deny').value = String(cfg.modelDenySeconds ?? 3600);
+    document.getElementById('cfg-queue-timeout').value = String(cfg.queueTimeoutSeconds ?? 300);
+    document.getElementById('cfg-cors').value = cfg.corsOrigin || '*';
+    document.getElementById('cfg-strict-tools').checked = Boolean(cfg.strictTools);
+    document.getElementById('cfg-log-bodies').checked = Boolean(cfg.logBodies);
+    document.getElementById('cfg-aliases').value = JSON.stringify(cfg.modelAliases || {}, null, 2);
+    document.getElementById('cfg-blocked').value = (cfg.blockedModels || []).join(', ');
+    const pgModel = document.getElementById('pg-model');
+    if (pgModel && !pgModel.value) pgModel.value = cfg.defaultModel || '';
+    configLoaded = true;
+    configSnapshot = configFormValue();
+    updateConfigDirty();
+  } catch (e) { notify('Failed to load config: ' + e.message, 'error'); }
+}
+
+async function saveConfigForm() {
+  updateConfigDirty();
+  if (!document.getElementById('cfg-aliases-err').hidden) {
+    notify('Fix invalid Model Aliases JSON before saving', 'error');
+    return;
+  }
+  const saveBtn = document.getElementById('cfg-save-btn');
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    const aliasesText = (document.getElementById('cfg-aliases').value || '{}').trim();
+    const modelAliases = JSON.parse(aliasesText);
+    const patch = {
+      defaultModel: document.getElementById('cfg-default-model').value.trim(),
+      fallbackModel: document.getElementById('cfg-fallback-model').value.trim(),
+      runtimeMode: document.getElementById('cfg-runtime-mode').value.trim(),
+      maxConcurrencyPerProfile: Number(document.getElementById('cfg-concurrency').value || 1),
+      modelDenySeconds: Number(document.getElementById('cfg-model-deny').value || 0),
+      queueTimeoutSeconds: Number(document.getElementById('cfg-queue-timeout').value || 0),
+      corsOrigin: document.getElementById('cfg-cors').value.trim() || '*',
+      strictTools: document.getElementById('cfg-strict-tools').checked,
+      logBodies: document.getElementById('cfg-log-bodies').checked,
+      modelAliases,
+      blockedModels: (document.getElementById('cfg-blocked').value || '').split(',').map(s => s.trim()).filter(Boolean),
+    };
+    const res = await api('/api/config', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    configSnapshot = configFormValue();
+    updateConfigDirty();
+    notify(res.message || 'Config saved', 'success');
+    refreshCurrent(false);
+  } catch (e) {
+    notify('Save failed: ' + e.message, 'error');
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+document.getElementById('pg-prompt').addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    e.preventDefault();
+    runPlayground();
+  }
+});
+
+function stopPlayground() {
+  if (pgAbort) {
+    pgAbort.abort();
+    pgAbort = null;
+  }
+}
+
+async function runPlayground() {
+  const promptEl = document.getElementById('pg-prompt');
+  const modelEl = document.getElementById('pg-model');
+  const outEl = document.getElementById('pg-out');
+  const metaEl = document.getElementById('pg-meta');
+  const btn = document.getElementById('pg-send');
+  const stopBtn = document.getElementById('pg-stop');
+  const prompt = (promptEl.value || '').trim();
+  if (!prompt) { notify('Enter a prompt first', 'error'); return; }
+  if (pgAbort) pgAbort.abort();
+  pgAbort = new AbortController();
+  btn.disabled = true;
+  if (stopBtn) stopBtn.hidden = false;
+  outEl.textContent = 'Running…';
+  metaEl.textContent = '';
+  try {
+    const res = await api('/api/playground', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: (modelEl.value || '').trim(), prompt }),
+      signal: pgAbort.signal,
+    });
+    metaEl.textContent = `profile: ${res.profile} | model: ${res.model} | latency: ${fmtMs(res.ms)}`;
+    outEl.textContent = res.reasoning
+      ? `[Reasoning]\n${res.reasoning}\n\n[Reply]\n${res.text}`
+      : (res.text || '(empty response)');
+  } catch (e) {
+    outEl.textContent = e && e.name === 'AbortError' ? 'Cancelled.' : 'Error: ' + e.message;
+  } finally {
+    pgAbort = null;
+    btn.disabled = false;
+    if (stopBtn) stopBtn.hidden = true;
+  }
+}
+
+function connectLiveEvents() {
+  const pill = document.getElementById('sse-pill');
+  try {
+    const es = new EventSource('/api/events');
+    es.onopen = () => { if (pill) { pill.textContent = 'SSE live'; pill.className = 'pill green'; } };
+    es.addEventListener('journal', (ev) => {
+      try {
+        const entry = JSON.parse(ev.data);
+        if (entry && typeof entry === 'object') {
+          journalEntries = [entry, ...journalEntries].slice(0, 200);
+          document.getElementById('tab-count-activity').textContent = String(journalEntries.length);
+          if (activeTab === 'activity') renderActivity();
+          return;
+        }
+      } catch {}
+      if (activeTab === 'activity') loadJournal();
+    });
+    es.onerror = () => { if (pill) { pill.textContent = 'SSE reconnecting…'; pill.className = 'pill amber'; } };
+  } catch {
+    if (pill) { pill.textContent = 'SSE unavailable'; pill.className = 'pill'; }
+  }
+}
+
+const initialHash = location.hash.replace(/^#/, '');
+if (TAB_ORDER.includes(initialHash) && initialHash !== 'overview') {
+  switchTab(initialHash, false);
+} else {
+  refreshCurrent(false);
+}
 startPolling();
+connectLiveEvents();
 </script>
 </body>
 </html>
