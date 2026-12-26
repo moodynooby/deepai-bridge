@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DeepAI Code Control
+GenericName=DeepAI bridge & profile control
+Comment=Manage DeepAI Code profiles, headless/desktop instances, and orchestration bridge
+Exec=/home/manasd/.local/bin/deepai-control
+Icon=deepai-control
+Terminal=false
+Categories=Utility;
+Keywords=deepai;accounts;bridge;control;gui;
+StartupNotify=false
