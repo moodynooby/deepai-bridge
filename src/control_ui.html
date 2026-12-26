@@ -1623,8 +1623,11 @@ function render(data) {
   if (h.error) { document.getElementById('bridge-error-text').textContent = h.error; errBox.hidden = false; }
   else errBox.hidden = true;
 
-  document.getElementById('kpi-active').textContent = active.label;
-  document.getElementById('kpi-active-port').textContent = `127.0.0.1:${active.port}`;
+  const pinned = Boolean(data.pinned);
+  document.getElementById('kpi-active').textContent = pinned ? active.label : 'Auto';
+  document.getElementById('kpi-active-port').textContent = pinned
+    ? `pinned · 127.0.0.1:${active.port}`
+    : `1st: ${active.label} (:${active.port})`;
 
   const liveCount = profiles.filter(p => p.port_live).length;
   document.getElementById('kpi-live').textContent = `${liveCount} / ${profiles.length}`;
@@ -1652,6 +1655,7 @@ function renderProfiles() {
   if (!lastState) return;
   const h = lastState.health || {};
   const active = lastState.active || { label: 'default', port: 3773 };
+  const pinned = Boolean(lastState.pinned);
   const accts = h.accounts_by_label || {};
   const q = (document.getElementById('profile-filter').value || '').trim().toLowerCase();
 
@@ -1751,7 +1755,7 @@ function renderProfiles() {
           <div class="profile-identity">
             <span class="dot ${p.port_live ? 'green' : ''}" aria-hidden="true"></span>
             <span class="profile-name">${labelJs}</span>
-            ${isActive ? '<span class="pill accent">ACTIVE</span>' : ''}
+            ${isActive ? `<span class="pill accent">${pinned ? 'PINNED' : 'AUTO FIRST'}</span>` : ''}
             ${p.port_live ? '<span class="pill green">LIVE</span>' : '<span class="pill">STOPPED</span>'}
             ${wsPill}
             ${acct && acct.in_flight ? '<span class="pill violet"><span class="dot violet pulse"></span>BUSY</span>' : ''}
@@ -1772,9 +1776,11 @@ function renderProfiles() {
 
         <div class="profile-actions">
           <div class="action-group">
-            ${isActive
-              ? `<button type="button" class="btn btn-sm" disabled>Active</button>`
-              : `<button type="button" class="btn btn-sm btn-primary" onclick="postAction('/api/profiles/${labelEnc}/activate', undefined, this)">Use for Bridge</button>`}
+            ${isActive && pinned
+              ? `<button type="button" class="btn btn-sm" onclick="postAction('/api/profiles/unpin', undefined, this)" title="Remove pin so the bridge uses automatic failover order">Unpin</button>`
+              : isActive
+                ? `<button type="button" class="btn btn-sm" onclick="postAction('/api/profiles/${labelEnc}/activate', undefined, this)" title="Explicitly pin this profile first for bridge & ACP">Pin First</button>`
+                : `<button type="button" class="btn btn-sm btn-primary" onclick="postAction('/api/profiles/${labelEnc}/activate', undefined, this)">Use for Bridge</button>`}
             ${p.port_live
               ? `<button type="button" class="btn btn-sm" onclick="postAction('/api/profiles/${labelEnc}/headless/stop', undefined, this)" title="Stop headless background server">Stop Headless</button>`
               : `<button type="button" class="btn btn-sm" onclick="postAction('/api/profiles/${labelEnc}/headless/start', undefined, this)" title="Run low-RAM background server (no Electron window)">Start Headless</button>`}
@@ -1783,6 +1789,7 @@ function renderProfiles() {
           <div class="action-group">
             <button type="button" class="btn btn-sm btn-ghost" onclick="openSessions('${labelEnc}', '${labelJs}')">Sessions</button>
             <button type="button" class="btn btn-sm btn-ghost" onclick="openThreads('${labelEnc}', '${labelJs}')">Chats</button>
+            <button type="button" class="btn btn-sm btn-ghost" onclick="postAction('/api/profiles/${labelEnc}/clear-marks', undefined, this)" title="Clear quota/overload health marks in orch-bridge-state.json">Clear Marks</button>
             ${p.label === 'default' ? '' : `
               <button type="button" class="btn btn-sm btn-danger" onclick="promptDeleteProfile('${labelJs}', '${esc(p.base_dir)}')">Delete</button>`}
           </div>

@@ -74,6 +74,7 @@ struct BridgeHealth {
 #[derive(Clone, Debug, Serialize)]
 struct ControlState {
     active: ActiveProfile,
+    pinned: bool,
     health: BridgeHealth,
     profiles: Vec<ProfileEntry>,
 }
@@ -119,14 +120,15 @@ fn deepai_bin(home: &Path) -> PathBuf {
 fn load_state(home: &Path) -> ControlState {
     let default_dir = home.join(".deepai-code");
 
-    let active = fs::read_to_string(active_file(home))
+    let parsed_active = fs::read_to_string(active_file(home))
         .ok()
-        .and_then(|raw| serde_json::from_str::<ActiveProfile>(&raw).ok())
-        .unwrap_or_else(|| ActiveProfile {
-            label: "default".into(),
-            base_dir: default_dir.to_string_lossy().to_string(),
-            port: 3773,
-        });
+        .and_then(|raw| serde_json::from_str::<ActiveProfile>(&raw).ok());
+    let pinned = parsed_active.is_some();
+    let active = parsed_active.unwrap_or_else(|| ActiveProfile {
+        label: "default".into(),
+        base_dir: default_dir.to_string_lossy().to_string(),
+        port: 3773,
+    });
 
     let mut profiles = vec![ProfileEntry {
         label: "default".into(),
@@ -169,6 +171,7 @@ fn load_state(home: &Path) -> ControlState {
 
     ControlState {
         active,
+        pinned,
         health: probe_bridge(),
         profiles,
     }
@@ -200,6 +203,20 @@ fn set_active(home: &Path, prof: &ProfileEntry) -> Result<String, String> {
         "Switched bridge & ACP to '{}' (port {})",
         prof.label, prof.port
     ))
+}
+
+fn unpin_active(home: &Path) -> Result<String, String> {
+    let path = active_file(home);
+    let existed = path.exists();
+    if existed {
+        fs::remove_file(&path).map_err(|e| format!("Failed to remove active-account.json: {e}"))?;
+        let _ = Command::new("systemctl")
+            .args(["--user", "restart", "deepai-orch-bridge.service"])
+            .status();
+        Ok("Unpinned profile — bridge & ACP now use automatic failover order".into())
+    } else {
+        Ok("No profile is currently pinned (already using auto order)".into())
+    }
 }
 
 fn create_profile(home: &Path, raw_name: &str) -> Result<String, String> {
@@ -650,6 +667,20 @@ async fn api_create_profile(
     res.map(Json).map_err(|e| json_err(StatusCode::BAD_REQUEST, e))
 }
 
+async fn api_unpin_profile() -> Result<Json<ActionResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let res = tokio::task::spawn_blocking(|| {
+        let home = home_dir();
+        let message = unpin_active(&home)?;
+        Ok::<_, String>(ActionResponse {
+            message,
+            state: load_state(&home),
+        })
+    })
+    .await
+    .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    res.map(Json).map_err(|e| json_err(StatusCode::BAD_REQUEST, e))
+}
+
 async fn api_activate_profile(
     AxumPath(label): AxumPath<String>,
 ) -> Result<Json<ActionResponse>, (StatusCode, Json<serde_json::Value>)> {
@@ -1000,7 +1031,7 @@ fn print_snapshot() {
 fn cli_dispatch(args: &[String]) -> Option<i32> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Usage: deepai-control [--port <port>] [--no-open] [--snapshot | --use <label> | --delete <label> | --clear-health <label>]"
+            "Usage: deepai-control [--port <port>] [--no-open] [--snapshot | --use <label> | --unpin | --delete <label> | --clear-health <label>]"
         );
         return Some(0);
     }
@@ -1008,8 +1039,20 @@ fn cli_dispatch(args: &[String]) -> Option<i32> {
         print_snapshot();
         return Some(0);
     }
-    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
     let home = home_dir();
+    if args.iter().any(|a| a == "--unpin") {
+        match unpin_active(&home) {
+            Ok(msg) => {
+                println!("{msg}");
+                return Some(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return Some(1);
+            }
+        }
+    }
+    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
     if let Some(label) = flag("--use") {
         if let Some(prof) = find_profile(&home, label) {
             match set_active(&home, &prof) {
@@ -1114,6 +1157,7 @@ async fn main() {
         .route("/api/logs", get(api_logs))
         .route("/api/bridge/{action}", post(api_bridge_action))
         .route("/api/profiles", post(api_create_profile))
+        .route("/api/profiles/unpin", post(api_unpin_profile))
         .route("/api/profiles/{label}", delete(api_delete_profile))
         .route("/api/profiles/{label}/activate", post(api_activate_profile))
         .route(
