@@ -21,9 +21,9 @@ No secret-file decryption, no spoofed headers. Requires `deepai` desktop or `dee
    - Wired into OpenCode (`~/.config/opencode/opencode.json`) and Hermes (`~/.hermes/config.yaml` `custom_providers`).
 
 3. **`deepai-control`** ([src/main.rs](src/main.rs), installed at `~/.local/bin/deepai-control`, desktop entry [deepai-control.desktop](deepai-control.desktop))
-   - Native `egui` desktop app + CLI for managing profiles (`default` + `~/.local/share/deepai-accounts/*`).
-   - GUI actions: switch active profile (`active-account.json`), start/stop headless `deepai serve --no-browser`, launch desktop app, inspect auth sessions, clear quota/overload marks, and delete non-default profiles.
-   - CLI flags: `--snapshot`, `--use <label>`, `--delete <label>`, `--clear-health <label>`.
+   - Embedded `axum` web dashboard (`http://127.0.0.1:8898/`) + CLI for managing profiles (`default` + `~/.local/share/deepai-accounts/*`).
+   - Web UI actions: switch active profile (`active-account.json`), start/stop headless `deepai serve --no-browser`, launch desktop app, inspect auth sessions, clear quota/overload marks, and delete non-default profiles.
+   - CLI flags: `--port <port>`, `--no-open`, `--snapshot`, `--use <label>`, `--delete <label>`, `--clear-health <label>`.
 
 ## Build & Install
 
