@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +19,12 @@ import {
 } from "../src/core/health.ts";
 import { Journal } from "../src/core/journal.ts";
 import { loadUnionModels, resolveModelAlias } from "../src/core/models.ts";
+import {
+  ensureProfileMachineId,
+  isolatedMachineCommand,
+  profileMachineIdHash,
+  type Profile,
+} from "../src/core/profiles.ts";
 import { listThreads, setThreadDeleted } from "../src/core/sqlite.ts";
 
 function makeTempDir(prefix: string): string {
@@ -167,6 +175,67 @@ describe("Models union & aliases", () => {
       expect(ma?.profiles).toEqual(["p1", "p2"]);
       expect(ma?.context_length).toBe(200000);
       expect(models.some((m) => m.id === "gpt-4o" && m.alias_for === "m-b")).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Per-profile machine id isolation", () => {
+  test("generates stable distinct 32-hex ids and exposes the hashed identity", () => {
+    const dir = makeTempDir("deepai-machine-id-");
+    try {
+      const mk = (name: string): Profile => ({
+        label: name,
+        baseDir: path.join(dir, name),
+        port: 3774,
+        wsUrl: "ws://127.0.0.1:3774/ws",
+      });
+      const p1 = mk("a1");
+      const p2 = mk("a2");
+      const id1 = ensureProfileMachineId(p1);
+      const id2 = ensureProfileMachineId(p2);
+      expect(id1).toMatch(/^[0-9a-f]{32}$/);
+      expect(id2).toMatch(/^[0-9a-f]{32}$/);
+      expect(id1).not.toBe(id2);
+      expect(ensureProfileMachineId(p1)).toBe(id1);
+      expect(profileMachineIdHash(p1.baseDir)).toBe(
+        createHash("sha256").update(id1).digest("hex"),
+      );
+      expect(profileMachineIdHash(path.join(dir, "missing"))).toBe("");
+
+      // Invalid or all-zero files are replaced
+      const badPath = path.join(p2.baseDir, ".machine-id");
+      fs.writeFileSync(badPath, "00000000000000000000000000000000\n");
+      expect(ensureProfileMachineId(p2)).not.toBe("0".repeat(32));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("isolated command shows the profile machine id without changing the host", () => {
+    const dir = makeTempDir("deepai-machine-ns-");
+    try {
+      const profile: Profile = {
+        label: "ns",
+        baseDir: dir,
+        port: 3774,
+        wsUrl: "ws://127.0.0.1:3774/ws",
+      };
+      const id = ensureProfileMachineId(profile);
+      const hostId = fs.readFileSync("/etc/machine-id", "utf8").trim().toLowerCase();
+      expect(id).not.toBe(hostId);
+
+      const isolated = isolatedMachineCommand(
+        "/bin/cat",
+        ["/etc/machine-id"],
+        path.join(dir, ".machine-id"),
+      );
+      const childId = execFileSync(isolated.command, isolated.args, { encoding: "utf8" })
+        .trim()
+        .toLowerCase();
+      expect(childId).toBe(id);
+      expect(fs.readFileSync("/etc/machine-id", "utf8").trim().toLowerCase()).toBe(hostId);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

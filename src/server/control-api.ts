@@ -17,6 +17,7 @@ import {
   launchHeadless,
   listSessions,
   pinActiveProfile,
+  profileMachineIdHash,
   readActiveProfile,
   stopHeadless,
   tcpAlive,
@@ -77,6 +78,7 @@ export async function buildControlState(ctx: ServerContext) {
       port: p.port,
       port_live: await tcpAlive(p.port),
       model_count: readProfileModels(p.baseDir).length,
+      machine_id_hash: profileMachineIdHash(p.baseDir),
     })),
   );
 

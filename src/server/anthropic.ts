@@ -148,8 +148,11 @@ export async function handleAnthropicMessages(
         };
         const parser = hasTools ? new IncrementalToolCallParser() : null;
         const textAcc: string[] = [];
+        const reasoningAcc: string[] = [];
         let blockIndex = -1;
         let textBlockOpen = false;
+        let thinkingBlockOpen = false;
+        let thinkingBlockIndex = -1;
         let toolCallsN = 0;
 
         const openTextBlock = () => {
@@ -167,6 +170,23 @@ export async function handleAnthropicMessages(
           if (!textBlockOpen) return;
           emit("content_block_stop", { type: "content_block_stop", index: blockIndex });
           textBlockOpen = false;
+        };
+
+        const openThinkingBlock = () => {
+          if (thinkingBlockOpen) return;
+          thinkingBlockIndex += 1;
+          thinkingBlockOpen = true;
+          emit("content_block_start", {
+            type: "content_block_start",
+            index: thinkingBlockIndex,
+            content_block: { type: "thinking", thinking: "", signature: null },
+          });
+        };
+
+        const closeThinkingBlock = () => {
+          if (!thinkingBlockOpen) return;
+          emit("content_block_stop", { type: "content_block_stop", index: thinkingBlockIndex });
+          thinkingBlockOpen = false;
         };
 
         const emitParsedEvents = (events: ReturnType<IncrementalToolCallParser["push"]>) => {
@@ -217,7 +237,15 @@ export async function handleAnthropicMessages(
             },
           });
           for await (const ev of iterRunEvents(handle)) {
-            if (ev.type === "delta" && ev.text) {
+            if (ev.type === "thought" && ev.text) {
+              reasoningAcc.push(ev.text);
+              openThinkingBlock();
+              emit("content_block_delta", {
+                type: "content_block_delta",
+                index: thinkingBlockIndex,
+                delta: { type: "thinking_delta", thinking: ev.text },
+              });
+            } else if (ev.type === "delta" && ev.text) {
               textAcc.push(ev.text);
               if (!parser) {
                 openTextBlock();
@@ -236,6 +264,7 @@ export async function handleAnthropicMessages(
           if (parser && !streamErr) {
             emitParsedEvents(parser.flush());
           }
+          closeThinkingBlock();
           if (blockIndex < 0) {
             openTextBlock();
           }

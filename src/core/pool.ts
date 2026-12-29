@@ -319,15 +319,21 @@ export class PoolManager {
           queue.close();
         };
 
-        turnTimer = setTimeout(() => {
-          finish({ type: "error", error: "Timed out waiting for DeepAI Code response" });
-        }, this.cfg.turnTimeoutMs);
+        const resetTurnTimer = () => {
+          if (turnTimer) clearTimeout(turnTimer);
+          turnTimer = setTimeout(() => {
+            finish({ type: "error", error: "Timed out waiting for DeepAI Code response" });
+          }, this.cfg.turnTimeoutMs);
+        };
+
+        resetTurnTimer();
 
         subId = client.subscribe(
           "orchestration.subscribeThread",
           { threadId: tid, requestCompletionMarker: true },
           (msg) => {
             if (finished) return;
+            resetTurnTimer();
             if (msg._tag === "Error") {
               finish({ type: "error", error: String(msg.error ?? "Unknown WS error") });
               return;
@@ -343,6 +349,16 @@ export class PoolManager {
 
               const extractedErr = extractEventError(et, pl);
               if (extractedErr) lastError = extractedErr;
+
+              // Reasoning/thinking detection: check the dedicated turn-item event first,
+              // then fall back to a permissive catch-all for any event whose type/kind
+              // mentions reasoning or thinking and carries a text payload.
+              const plType = String(pl.type ?? "");
+              const plKind = String(pl.kind ?? "");
+              const isReasoningEvent =
+                /reasoning|thinking/i.test(et) ||
+                /reasoning|thinking/i.test(plType) ||
+                /reasoning|thinking/i.test(plKind);
 
               if (et === "message.updated" && pl.createdBy === "agent") {
                 const mid = String(pl.id ?? "");
@@ -362,6 +378,16 @@ export class PoolManager {
                 if (text.length > prev) {
                   thoughtOffsets.set(iid, text.length);
                   queue.push({ type: "thought", text: text.slice(prev) });
+                }
+              } else if (isReasoningEvent && !et.startsWith("message.")) {
+                const iid = String(pl.id ?? pl.itemId ?? et);
+                const text = typeof pl.text === "string" ? pl.text : typeof pl.content === "string" ? pl.content : "";
+                if (text) {
+                  const prev = thoughtOffsets.get(iid) ?? 0;
+                  if (text.length > prev) {
+                    thoughtOffsets.set(iid, text.length);
+                    queue.push({ type: "thought", text: text.slice(prev) });
+                  }
                 }
               } else if (et === "runtime-request.updated" && pl.status === "pending") {
                 const reqId = String(pl.id ?? pl.requestId ?? "");
@@ -495,6 +521,10 @@ export class PoolManager {
           if (!attempted.has(label)) attempts.push({ label, class: "skipped_model_missing" });
           continue;
         }
+        if (!(await wsPortReachable(profile.wsUrl, 200))) {
+          if (!attempted.has(label)) attempts.push({ label, class: "skipped_unreachable" });
+          continue;
+        }
         if ((busyUntil.get(label) ?? 0) > Date.now()) {
           anyBusy = true;
           continue;
@@ -526,7 +556,11 @@ export class PoolManager {
           const errMsg = first.error ?? "Unknown error";
           const cls = classifyError(errMsg);
           attempts.push({ label, class: cls, ms, error: capStr(errMsg, 256) });
-          if (cls === "quota" || cls === "overload") {
+          if (cls === "quota") {
+            // Quota/daily-limit is per-model, not per-profile: mark only this
+            // model as denied so other models can still use this profile.
+            this.health.markModelDenied(label, model);
+          } else if (cls === "overload") {
             this.health.markFailure(label, cls, errMsg);
           } else if (cls === "model_missing") {
             this.health.markModelDenied(label, model);

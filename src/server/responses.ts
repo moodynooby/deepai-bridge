@@ -305,7 +305,7 @@ export async function handleResponses(ctx: ServerContext, req: Request): Promise
     return new Response(readable, { status: 200, headers: sseHeaders(ctx.cfg.corsOrigin) });
   }
 
-  const { text: fullText, error: runErr } = await collectRun(handle);
+  const { text: fullText, reasoning: reasoningText, error: runErr } = await collectRun(handle);
   if (runErr && !fullText) {
     const cls = classifyError(runErr);
     const status = errorClassToHttpStatus(cls);
@@ -322,6 +322,8 @@ export async function handleResponses(ctx: ServerContext, req: Request): Promise
     });
     return jsonResponse({ error: { message: runErr, type: cls } }, status, ctx.cfg.corsOrigin);
   }
+
+  const outputText = reasoningText ? `${reasoningText}\n\n${fullText}` : fullText;
 
   const output: Array<Record<string, unknown>> = [];
   if (hasTools) {
@@ -349,10 +351,10 @@ export async function handleResponses(ctx: ServerContext, req: Request): Promise
       id: msgId,
       type: "message",
       role: "assistant",
-      content: [{ type: "output_text", text: fullText, annotations: [] }],
+      content: [{ type: "output_text", text: outputText, annotations: [] }],
     });
   }
-  const usage = buildUsage(formatted.text, fullText);
+  const usage = buildUsage(formatted.text, outputText);
   ctx.journal.write({
     route: "/v1/responses",
     profile: handle.profile.label,

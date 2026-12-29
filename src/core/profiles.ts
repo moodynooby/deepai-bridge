@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -6,6 +7,9 @@ import { promisify } from "node:util";
 import type { RuntimeConfig } from "./config.ts";
 
 const execFileAsync = promisify(execFile);
+
+const MACHINE_ID_FILE = ".machine-id";
+const MACHINE_ID_RE = /^[0-9a-f]{32}$/;
 
 export interface Profile {
   label: string;
@@ -132,6 +136,88 @@ export function createProfile(cfg: RuntimeConfig, rawName: string): Profile {
   };
 }
 
+/** Stable per-profile Linux machine id, isolated via a per-process mount namespace. */
+export function profileMachineIdFile(profile: Profile): string {
+  return path.join(profile.baseDir, MACHINE_ID_FILE);
+}
+
+function readValidMachineId(file: string): string | null {
+  try {
+    const id = fs.readFileSync(file, "utf8").trim().toLowerCase();
+    return MACHINE_ID_RE.test(id) && !/^0+$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+export function ensureProfileMachineId(profile: Profile): string {
+  fs.mkdirSync(profile.baseDir, { recursive: true });
+  const file = profileMachineIdFile(profile);
+  const existing = readValidMachineId(file);
+  if (existing) return existing;
+  const id = randomBytes(16).toString("hex");
+  fs.writeFileSync(file, `${id}\n`, { mode: 0o600 });
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch {
+    // best effort on existing files
+  }
+  return id;
+}
+
+/** SHA-256 digest of the profile's machine id — the value DeepAI Code sends as X-DeepAI-Code-Machine. */
+export function profileMachineIdHash(baseDir: string): string {
+  const id = readValidMachineId(path.join(baseDir, MACHINE_ID_FILE));
+  return id ? createHash("sha256").update(id).digest("hex") : "";
+}
+
+export interface IsolatedCommand {
+  command: string;
+  args: string[];
+}
+
+/**
+ * Build a command whose child sees `machineIdFile` as /etc/machine-id without changing
+ * the host file. DeepAI Code hashes /etc/machine-id once per backend process and uses
+ * that digest for X-DeepAI-Code-Machine and the check-in proof.
+ */
+export function isolatedMachineCommand(
+  bin: string,
+  binArgs: string[],
+  machineIdFile: string,
+  opts: { desktop?: boolean } = {},
+): IsolatedCommand {
+  const desktopArgs = opts.desktop ? ["--no-sandbox"] : [];
+  const hasBwrap = fs.existsSync("/usr/bin/bwrap") || fs.existsSync("/bin/bwrap");
+  if (hasBwrap) {
+    return {
+      command: "bwrap",
+      args: [
+        "--unshare-user",
+        "--bind", "/", "/",
+        "--bind", machineIdFile, "/etc/machine-id",
+        "--dev-bind", "/dev", "/dev",
+        "--proc", "/proc",
+        bin,
+        ...desktopArgs,
+        ...binArgs,
+      ],
+    };
+  }
+  return {
+    command: "unshare",
+    args: [
+      "-Urm", "sh", "-c",
+      'mount --bind "$1" /etc/machine-id && shift && exec "$@"',
+      "deepai-machine",
+      machineIdFile,
+      bin,
+      ...desktopArgs,
+      ...binArgs,
+    ],
+  };
+}
+
 export async function tcpAlive(port: number, host = "127.0.0.1", timeoutMs = 150): Promise<boolean> {
   return await new Promise<boolean>((resolve) => {
     const socket = net.createConnection({ host, port });
@@ -160,11 +246,14 @@ export async function wsPortReachable(wsUrl: string, timeoutMs = 150): Promise<b
 export function launchHeadless(cfg: RuntimeConfig, profile: Profile): void {
   fs.mkdirSync(profile.baseDir, { recursive: true });
   fs.writeFileSync(path.join(profile.baseDir, ".orch-port"), String(profile.port));
-  const child = spawn(
+  const machineIdFile = profileMachineIdFile(profile);
+  ensureProfileMachineId(profile);
+  const isolated = isolatedMachineCommand(
     cfg.deepaiBin,
     ["serve", "--no-browser", "--base-dir", profile.baseDir, "--port", String(profile.port)],
-    { detached: true, stdio: "ignore" },
+    machineIdFile,
   );
+  const child = spawn(isolated.command, isolated.args, { detached: true, stdio: "ignore" });
   child.unref();
 }
 
@@ -179,7 +268,7 @@ export async function stopHeadless(profile: Profile): Promise<boolean> {
     }
   }
   try {
-    await execFileAsync("pkill", ["-f", `--base-dir ${profile.baseDir}`]);
+    await execFileAsync("pkill", ["-f", "--", `--base-dir ${profile.baseDir}`]);
     stopped = true;
   } catch {
     // no matching process
@@ -190,18 +279,37 @@ export async function stopHeadless(profile: Profile): Promise<boolean> {
 export async function launchDesktop(profile: Profile): Promise<void> {
   fs.mkdirSync(profile.baseDir, { recursive: true });
   fs.writeFileSync(path.join(profile.baseDir, ".orch-port"), String(profile.port));
-  if (await tcpAlive(profile.port)) {
-    await stopHeadless(profile);
-    for (let i = 0; i < 25; i += 1) {
-      if (!(await tcpAlive(profile.port))) break;
-      await new Promise((r) => setTimeout(r, 100));
-    }
+
+  // Stop any running headless server for this profile, ignoring errors
+  try {
+    await stopHeadless(profile).catch(err => {
+      console.warn(`Failed to stop headless for profile ${profile.label}: ${err.message}`);
+    });
+  } catch (err) {
+    console.warn(`Exception while stopping headless for profile ${profile.label}: ${err}`);
   }
+
+  // Wait until the port is no longer reachable, up to 30 seconds
+  const maxAttempts = 30;
+  const delayMs = 1000;
+  for (let i = 0; i < maxAttempts; i++) {
+    if (!(await tcpAlive(profile.port))) {
+      break; // Headless server appears stopped
+    }
+    await new Promise(r => setTimeout(r, delayMs));
+  }
+
   const args: string[] = [];
   if (profile.label !== "default") {
     args.push(`--user-data-dir=${path.join(profile.baseDir, "electron-userdata")}`);
   }
-  const child = spawn("/opt/DeepAI Code/deepai-code", args, {
+
+  const machineIdFile = profileMachineIdFile(profile);
+  ensureProfileMachineId(profile);
+  const isolated = isolatedMachineCommand("/opt/DeepAI Code/deepai-code", args, machineIdFile, {
+    desktop: true,
+  });
+  const child = spawn(isolated.command, isolated.args, {
     detached: true,
     stdio: "ignore",
     env: {

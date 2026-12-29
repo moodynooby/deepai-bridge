@@ -250,21 +250,38 @@ export class DeepAIWsClient {
   }
 
   async refreshProjects(): Promise<void> {
-    const msg = await this.callRpc("orchestration.subscribeShell", {});
-    const values = Array.isArray(msg.values) ? msg.values : [];
-    for (const v of values) {
-      if (!v || typeof v !== "object") continue;
-      const vObj = v as Record<string, unknown>;
-      if (vObj.kind !== "snapshot") continue;
-      const snap = vObj.snapshot as { projects?: Array<{ id?: string; workspaceRoot?: string }> } | undefined;
-      const projects = Array.isArray(snap?.projects) ? snap.projects : [];
+    // subscribeShell is a long-lived subscription, not a one-shot RPC; it may not
+    // respond via callRpc. Try it first, then fall back to getSnapshot.
+    try {
+      const msg = await this.callRpc("orchestration.subscribeShell", {});
+      const values = Array.isArray(msg.values) ? msg.values : [];
+      for (const v of values) {
+        if (!v || typeof v !== "object") continue;
+        const vObj = v as Record<string, unknown>;
+        if (vObj.kind !== "snapshot") continue;
+        const snap = vObj.snapshot as { projects?: Array<{ id?: string; workspaceRoot?: string }> } | undefined;
+        const projects = Array.isArray(snap?.projects) ? snap.projects : [];
+        for (const p of projects) {
+          if (p.id && !this.defaultProjectId) this.defaultProjectId = p.id;
+          if (p.id && p.workspaceRoot) {
+            this.projectsByRoot.set(safeRealpath(p.workspaceRoot), p.id);
+          }
+        }
+        break;
+      }
+      if (this.defaultProjectId) return;
+    } catch {
+      // subscribeShell did not respond as a one-shot RPC; fall through to getSnapshot
+    }
+    try {
+      const snap = await this.callRpc("orchestration.getSnapshot", {});
+      const exit = snap.exit as { value?: { projects?: Array<{ id?: string }> } } | undefined;
+      const projects = Array.isArray(exit?.value?.projects) ? exit.value.projects : [];
       for (const p of projects) {
         if (p.id && !this.defaultProjectId) this.defaultProjectId = p.id;
-        if (p.id && p.workspaceRoot) {
-          this.projectsByRoot.set(safeRealpath(p.workspaceRoot), p.id);
-        }
       }
-      break;
+    } catch {
+      // getSnapshot also unavailable; projects will be resolved on demand
     }
   }
 
@@ -274,11 +291,17 @@ export class DeepAIWsClient {
 
     const cwd = process.cwd() !== "/" ? process.cwd() : homeDir();
     const title = path.basename(cwd) || "bridge";
-    await execFileAsync(
-      this.opts.deepaiBin,
-      ["project", "add", "--base-dir", this.opts.baseDir, "--title", title, cwd],
-      { timeout: 15_000 },
-    );
+    // project add may fail if a project already exists for this cwd/base-dir;
+    // fall through to getSnapshot to discover the existing project id.
+    try {
+      await execFileAsync(
+        this.opts.deepaiBin,
+        ["project", "add", "--base-dir", this.opts.baseDir, "--title", title, cwd],
+        { timeout: 15_000 },
+      );
+    } catch {
+      // ignore — project may already exist
+    }
 
     const snap = await this.callRpc("orchestration.getSnapshot", {});
     const exit = snap.exit as { value?: { projects?: Array<{ id?: string }> } } | undefined;

@@ -34,7 +34,10 @@ export function classifyError(msg: string): ErrorClass {
     low.includes("allowance") ||
     low.includes("insufficient") ||
     low.includes("rate limit") ||
-    low.includes("429")
+    low.includes("429") ||
+    low.includes("machine_bound") ||
+    low.includes("daily") ||
+    low.includes("not available right now")
   ) {
     return "quota";
   }
@@ -43,7 +46,9 @@ export function classifyError(msg: string): ErrorClass {
     low.includes("503") ||
     low.includes("529") ||
     low.includes("capacity") ||
-    low.includes("temporarily unavailable")
+    low.includes("temporarily unavailable") ||
+    low.includes("call_timeout") ||
+    low.includes("time limit")
   ) {
     return "overload";
   }

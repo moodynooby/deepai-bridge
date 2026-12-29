@@ -1,0 +1,64 @@
+{
+  "record_type": "workspace-run",
+  "schema_version": 1,
+  "run_id": "d2ee4ddd-a655-47dc-9797-b5969e91f007",
+  "project": "deepai-bridge",
+  "started_at": "2026-12-29T06:00:00Z",
+  "finished_at": "2026-12-29T06:28:48Z",
+  "summary": "Implemented and deployed per-account machine-ID isolation in the bridge: each profile backend runs in a private user+mount namespace with its own stable <baseDir>/.machine-id bind-mounted over /etc/machine-id. Host /etc/machine-id unchanged; no app binary or wire-header injection. User explicitly authorized overriding the project's no-spoof rule.",
+  "outcome": "completed",
+  "tools": [
+    {
+      "name": "bun",
+      "version": "1.5.0"
+    },
+    {
+      "name": "bwrap",
+      "version": "0.8.0"
+    },
+    {
+      "name": "curl",
+      "version": "8.x"
+    }
+  ],
+  "actions": [
+    {
+      "at": "2026-12-2906:00:00Z",
+      "kind": "observation",
+      "summary": "Inspected app.asar machine-ID code: /etc/machine-id then /var/lib/dbus/machine-id, validated [0-9a-f]{32}, SHA-256 hashed once per process, sent as X-DeepAI-Code-Machine and folded into deepAICheckInProofRequest; no env override. Tested unshare -Urm and bwrap --unshare-user bind-mount over /etc/machine-id; host file stayed unchanged and deepai --version worked in namespace.",
+      "result": "Per-process mount-namespace isolation is feasible without root or binary patching. Desktop Electron needs --no-sandbox in namespace (chrome-sandbox helper is not 4755 on this host)."
+    },
+    {
+      "at": "2026-12-2906:10:00Z",
+      "kind": "observation",
+      "summary": "Asked whether to override AGENTS.md/README no-spoof rule; user chose 'Implement it'.",
+      "result": "Explicit user authorization to implement per-account machine-ID isolation."
+    },
+    {
+      "at": "2026-12-2906:15:00Z",
+      "kind": "command",
+      "summary": "Edited src/core/profiles.ts: ensureProfileMachineId, profileMachineIdHash, isolatedMachineCommand (bwrap primary, unshare fallback), wired into launchHeadless/launchDesktop; fixed stopHeadless pkill pattern via '--' so profile restart works. Exposed machine_id_hash in src/server/control-api.ts. Added two tests in test/core.test.ts; updated AGENTS.md, README.md, notes/machine-id-isolation.md.",
+      "result": "bun run typecheck && bun test: 15 pass, 0 fail (72 expect calls)."
+    },
+    {
+      "at": "2026-12-2906:25:00Z",
+      "kind": "command",
+      "summary": "Ran scripts/deploy.sh; restarted a2 headless and started default headless via the new isolated launcher; inspected /proc/<pid>/root/etc/machine-id and /api/state.",
+      "result": "a2 backend sees 71e43c6e..., default backend sees 2f9718ac..., host /etc/machine-id remains 12226041...5480. /api/state machine_id_hash values match SHA-256 of each profile ID; /health ok=true, ws_connected=true, active_profile=a2."
+    }
+  ],
+  "evidence": [
+    {
+      "path": "notes/machine-id-isolation.md",
+      "sha256": "9250dcc56c433a3317bde76a949a0edf1a79b7898b48aabc4fd2d366cc5c0cc1",
+      "size_bytes": 2303
+    }
+  ],
+  "cleanup": {
+    "status": "complete",
+    "details": "Removed /tmp/opencode test scratch files (fake-machine-id, mnttest, mntpid). No host /etc/machine-id changes; no target artifacts. Long-running bridge and two headless profile backends intentionally left running."
+  },
+  "related_runs": [
+    "6becfde3-200e-4682-bb11-c1ff67959583"
+  ]
+}

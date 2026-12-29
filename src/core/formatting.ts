@@ -277,6 +277,74 @@ export function parseSingleToolCall(rawJson: string): ParsedToolCall | null {
   }
 }
 
+/**
+ * Finds balanced-brace `{...}` substrings in text (handles one level of nesting).
+ */
+function findBalancedObjects(text: string): Array<{ start: number; end: number; raw: string }> {
+  const results: Array<{ start: number; end: number; raw: string }> = [];
+  let depth = 0;
+  let start = -1;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "{") {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        results.push({ start, end: i + 1, raw: text.slice(start, i + 1) });
+        start = -1;
+      }
+    }
+  }
+  return results;
+}
+
+/**
+ * Extracts raw JSON tool calls of the form `{"name":"...","arguments":{...}}`
+ * that appear in model text WITHOUT the `{"name":...}` wrapper delimiters.
+ * Deduplicates identical (name, arguments) pairs to break repetition loops.
+ */
+export function extractRawToolCalls(text: string): { calls: ParsedToolCall[]; cleaned: string } {
+  const calls: ParsedToolCall[] = [];
+  const seen = new Set<string>();
+  const objects = findBalancedObjects(text);
+  const removals: Array<{ start: number; end: number }> = [];
+
+  for (const obj of objects) {
+    try {
+      const parsed = JSON.parse(obj.raw) as Record<string, unknown>;
+      const name = typeof parsed.name === "string" ? parsed.name : "";
+      const args = parsed.arguments ?? {};
+      if (!name) continue;
+      const key = `${name}:${JSON.stringify(args)}`;
+      if (seen.has(key)) continue; // dedupe repetition loops
+      seen.add(key);
+      calls.push({
+        id: `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
+        type: "function",
+        function: {
+          name,
+          arguments: typeof args === "string" ? args : JSON.stringify(args),
+        },
+      });
+      removals.push({ start: obj.start, end: obj.end });
+    } catch {
+      // Not valid JSON or not a tool call — leave as text
+    }
+  }
+
+  let cleaned = text;
+  if (removals.length > 0) {
+    removals.sort((a, b) => b.start - a.start);
+    for (const r of removals) {
+      cleaned = cleaned.slice(0, r.start) + cleaned.slice(r.end);
+    }
+    cleaned = cleaned.replace(/\s+/g, " ").trim();
+  }
+  return { calls, cleaned };
+}
+
 export function parseToolCalls(text: string): { calls: ParsedToolCall[]; cleaned: string } {
   const parser = new IncrementalToolCallParser();
   const events: Array<{ type: "text"; text: string } | { type: "tool_call"; call: ParsedToolCall }> = [];
@@ -287,7 +355,21 @@ export function parseToolCalls(text: string): { calls: ParsedToolCall[]; cleaned
     if (ev.type === "tool_call") calls.push(ev.call);
     else textParts.push(ev.text);
   }
-  return { calls, cleaned: textParts.join("").trim() };
+  let cleaned = textParts.join("").trim();
+
+  // Also extract raw JSON tool calls (no delimiter wrapper) from model text,
+  // and dedupe against delimiter-parsed calls.
+  const existingKeys = new Set(calls.map((c) => `${c.function.name}:${c.function.arguments}`));
+  const raw = extractRawToolCalls(cleaned);
+  for (const c of raw.calls) {
+    const key = `${c.function.name}:${c.function.arguments}`;
+    if (existingKeys.has(key)) continue;
+    existingKeys.add(key);
+    calls.push(c);
+  }
+  cleaned = raw.cleaned;
+
+  return { calls, cleaned };
 }
 
 export type StreamParseEvent =

@@ -95,7 +95,9 @@ if (import.meta.main) {
   const cfg = loadConfig();
   const health = new HealthStore(cfg);
   const journal = new Journal(cfg);
-  const pool = new PoolManager(cfg, health);
+  const pool = new PoolManager(cfg, health, {
+    onLog: (msg) => console.log(`[pool] ${msg}`),
+  });
   const ctx: ServerContext = { cfg, pool, journal };
 
   const server = Bun.serve({
