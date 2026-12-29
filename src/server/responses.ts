@@ -7,12 +7,14 @@ import {
 } from "../core/formatting.ts";
 import { classifyError, errorClassToHttpStatus } from "../core/health.ts";
 import {
+  bodyLogFields,
   collectRun,
   iterRunEvents,
   jsonResponse,
   parseJsonBody,
   resolveRequestModel,
   sseHeaders,
+  StreamTrace,
   startRun,
   type ServerContext,
 } from "./shared.ts";
@@ -31,6 +33,8 @@ export async function handleResponses(ctx: ServerContext, req: Request): Promise
       error: parsed.message,
       ms: Date.now() - t0,
       status: parsed.status,
+      ...(parsed.code ? { code: parsed.code } : {}),
+      ...bodyLogFields(ctx.cfg, parsed.rawBody),
     });
     return jsonResponse(
       { error: { message: parsed.message, type: parsed.type } },
@@ -39,7 +43,7 @@ export async function handleResponses(ctx: ServerContext, req: Request): Promise
     );
   }
 
-  const { body } = parsed;
+  const { rawBody, body } = parsed;
   const { requestedModel, resolvedModel } = resolveRequestModel(ctx.cfg, body);
   const stream = body.stream === true;
   const tools = Array.isArray(body.tools) && body.tools.length > 0 ? body.tools : undefined;
@@ -88,6 +92,7 @@ export async function handleResponses(ctx: ServerContext, req: Request): Promise
     attachments: formatted.attachments,
     hasTools,
     toolNames: formatted.toolNames,
+    requestBody: rawBody,
     signal: req.signal,
     t0,
   });
@@ -113,6 +118,7 @@ export async function handleResponses(ctx: ServerContext, req: Request): Promise
         };
         const parser = hasTools ? new IncrementalToolCallParser() : null;
         const textAcc: string[] = [];
+        const streamTrace = ctx.cfg.logStreamEvents ? new StreamTrace() : null;
         const outputItems: Array<Record<string, unknown>> = [];
         let outputIndex = 0;
         let textItemOpen = false;
@@ -232,6 +238,7 @@ export async function handleResponses(ctx: ServerContext, req: Request): Promise
             response: { id: respId, object: "response", status: "in_progress", model: handle.usedModel, created_at: createdAt },
           });
           for await (const ev of iterRunEvents(handle)) {
+            streamTrace?.record(ev);
             if (ev.type === "delta" && ev.text) {
               textAcc.push(ev.text);
               if (!parser) {
@@ -292,6 +299,8 @@ export async function handleResponses(ctx: ServerContext, req: Request): Promise
             error: streamErr,
             ms: Date.now() - t0,
             status: 200,
+            ...(streamTrace ? { stream_trace: streamTrace.snapshot() } : {}),
+            ...bodyLogFields(ctx.cfg, rawBody, textAcc.join("")),
           });
         } finally {
           handle.release();
@@ -319,6 +328,7 @@ export async function handleResponses(ctx: ServerContext, req: Request): Promise
       error_class: cls,
       ms: Date.now() - t0,
       status,
+      ...bodyLogFields(ctx.cfg, rawBody, fullText),
     });
     return jsonResponse({ error: { message: runErr, type: cls } }, status, ctx.cfg.corsOrigin);
   }
@@ -367,6 +377,7 @@ export async function handleResponses(ctx: ServerContext, req: Request): Promise
     attempts: handle.attempts,
     ms: Date.now() - t0,
     status: 200,
+    ...bodyLogFields(ctx.cfg, rawBody, fullText),
   });
 
   return jsonResponse(

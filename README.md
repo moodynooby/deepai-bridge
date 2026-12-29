@@ -30,4 +30,6 @@ bun run build
 
 The shared core handles orchestration WebSocket v2 connections, profile failover, health/cooldown tracking, model aliases, concurrency, and rotating JSONL journals. The HTTP bridge supports streaming and non-streaming chat completions, Responses API, Anthropic Messages, attachments, tool calls, CORS, and optional API-key authentication. The control dashboard supports live configuration updates and profile/session management.
 
+For mid-stream diagnostics, enable **log_stream_events (metadata only)** in the dashboard's Hot-Reload Config, or set `BRIDGE_LOG_STREAM_EVENTS=1` before startup. The Activity journal shows event counts and timing, with event-by-event timing and errors on hover. To log request JSON and model responses across all three inference routes, enable **log_bodies** or set `BRIDGE_LOG_BODIES=1`; each body is capped at 64 KiB and journal files are restricted to owner read/write. Both options are off by default.
+
 The TypeScript implementation is under `src/`.

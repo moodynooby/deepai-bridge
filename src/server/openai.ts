@@ -5,14 +5,16 @@ import {
   IncrementalToolCallParser,
   parseToolCalls,
 } from "../core/formatting.ts";
-import { capStr, classifyError, errorClassToHttpStatus } from "../core/health.ts";
+import { classifyError, errorClassToHttpStatus } from "../core/health.ts";
 import {
+  bodyLogFields,
   collectRun,
   iterRunEvents,
   jsonResponse,
   parseJsonBody,
   resolveRequestModel,
   sseHeaders,
+  StreamTrace,
   startRun,
   type ServerContext,
 } from "./shared.ts";
@@ -24,14 +26,14 @@ export async function handleChatCompletions(
   const t0 = Date.now();
   const parsed = await parseJsonBody(req);
   if (!parsed.ok) {
-    if (!parsed.code) {
-      ctx.journal.write({
-        route: "/v1/chat/completions",
-        error: parsed.message,
-        ms: Date.now() - t0,
-        status: parsed.status,
-      });
-    }
+    ctx.journal.write({
+      route: "/v1/chat/completions",
+      error: parsed.message,
+      ms: Date.now() - t0,
+      status: parsed.status,
+      ...(parsed.code ? { code: parsed.code } : {}),
+      ...bodyLogFields(ctx.cfg, parsed.rawBody),
+    });
     const errObj: Record<string, string> = { message: parsed.message };
     if (parsed.code) errObj.code = parsed.code;
     else errObj.type = parsed.type;
@@ -72,6 +74,7 @@ export async function handleChatCompletions(
     attachments: formatted.attachments,
     hasTools,
     toolNames: formatted.toolNames,
+    requestBody: rawBody,
     signal: req.signal,
     t0,
   });
@@ -84,7 +87,6 @@ export async function handleChatCompletions(
 
   const cid = `chatcmpl-${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
   const created = Math.floor(Date.now() / 1000);
-  const reqBodyLog = ctx.cfg.logBodies ? capStr(rawBody, 64 * 1024) : undefined;
 
   if (stream) {
     const encoder = new TextEncoder();
@@ -127,11 +129,13 @@ export async function handleChatCompletions(
         const parser = hasTools ? new IncrementalToolCallParser() : null;
         const textAcc: string[] = [];
         const reasoningAcc: string[] = [];
+        const streamTrace = ctx.cfg.logStreamEvents ? new StreamTrace() : null;
         let toolCallIdx = 0;
         let streamErr: string | null = null;
 
         try {
           for await (const ev of iterRunEvents(handle)) {
+            streamTrace?.record(ev);
             if (ev.type === "thought" && ev.text) {
               reasoningAcc.push(ev.text);
               sendChunk({
@@ -217,9 +221,9 @@ export async function handleChatCompletions(
             error: streamErr,
             ms: Date.now() - t0,
             status: 200,
+            ...(streamTrace ? { stream_trace: streamTrace.snapshot() } : {}),
+            ...bodyLogFields(ctx.cfg, rawBody, textAcc.join("")),
           };
-          if (reqBodyLog !== undefined) entry.req_body = reqBodyLog;
-          if (ctx.cfg.logBodies) entry.resp_body = capStr(textAll, 64 * 1024);
           ctx.journal.write(entry);
         } finally {
           handle.release();
@@ -249,6 +253,7 @@ export async function handleChatCompletions(
       error_class: cls,
       ms: Date.now() - t0,
       status,
+      ...bodyLogFields(ctx.cfg, rawBody, textAll),
     });
     return jsonResponse(
       { error: { message: runErr, type: cls === "error" ? "orch_bridge_error" : cls, code: cls } },
@@ -292,9 +297,8 @@ export async function handleChatCompletions(
     attempts: handle.attempts,
     ms: Date.now() - t0,
     status: 200,
+    ...bodyLogFields(ctx.cfg, rawBody, textAll),
   };
-  if (reqBodyLog !== undefined) entry.req_body = reqBodyLog;
-  if (ctx.cfg.logBodies) entry.resp_body = capStr(textAll, 64 * 1024);
   ctx.journal.write(entry);
 
   return jsonResponse(

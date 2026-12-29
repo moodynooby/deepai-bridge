@@ -7,12 +7,14 @@ import {
 } from "../core/formatting.ts";
 import { classifyError, errorClassToHttpStatus } from "../core/health.ts";
 import {
+  bodyLogFields,
   collectRun,
   iterRunEvents,
   jsonResponse,
   parseJsonBody,
   resolveRequestModel,
   sseHeaders,
+  StreamTrace,
   startRun,
   type ServerContext,
 } from "./shared.ts";
@@ -33,6 +35,8 @@ export async function handleAnthropicMessages(
       error: parsed.message,
       ms: Date.now() - t0,
       status: parsed.status,
+      ...(parsed.code ? { code: parsed.code } : {}),
+      ...bodyLogFields(ctx.cfg, parsed.rawBody),
     });
     return jsonResponse(
       { type: "error", error: { type: parsed.type, message: parsed.message } },
@@ -41,7 +45,7 @@ export async function handleAnthropicMessages(
     );
   }
 
-  const { body } = parsed;
+  const { rawBody, body } = parsed;
   const { requestedModel, resolvedModel } = resolveRequestModel(ctx.cfg, body);
   const stream = body.stream === true;
   const tools = Array.isArray(body.tools) && body.tools.length > 0 ? body.tools : undefined;
@@ -119,6 +123,7 @@ export async function handleAnthropicMessages(
     attachments: formatted.attachments,
     hasTools,
     toolNames: formatted.toolNames,
+    requestBody: rawBody,
     signal: req.signal,
     t0,
   });
@@ -149,6 +154,7 @@ export async function handleAnthropicMessages(
         const parser = hasTools ? new IncrementalToolCallParser() : null;
         const textAcc: string[] = [];
         const reasoningAcc: string[] = [];
+        const streamTrace = ctx.cfg.logStreamEvents ? new StreamTrace() : null;
         let blockIndex = -1;
         let textBlockOpen = false;
         let thinkingBlockOpen = false;
@@ -237,6 +243,7 @@ export async function handleAnthropicMessages(
             },
           });
           for await (const ev of iterRunEvents(handle)) {
+            streamTrace?.record(ev);
             if (ev.type === "thought" && ev.text) {
               reasoningAcc.push(ev.text);
               openThinkingBlock();
@@ -293,6 +300,8 @@ export async function handleAnthropicMessages(
             error: streamErr,
             ms: Date.now() - t0,
             status: 200,
+            ...(streamTrace ? { stream_trace: streamTrace.snapshot() } : {}),
+            ...bodyLogFields(ctx.cfg, rawBody, textAcc.join("")),
           });
         } finally {
           handle.release();
@@ -320,6 +329,7 @@ export async function handleAnthropicMessages(
       error_class: cls,
       ms: Date.now() - t0,
       status,
+      ...bodyLogFields(ctx.cfg, rawBody, fullText),
     });
     return jsonResponse(
       { type: "error", error: { type: "api_error", message: runErr } },
@@ -372,6 +382,7 @@ export async function handleAnthropicMessages(
     attempts: handle.attempts,
     ms: Date.now() - t0,
     status: 200,
+    ...bodyLogFields(ctx.cfg, rawBody, fullText),
   });
 
   return jsonResponse(

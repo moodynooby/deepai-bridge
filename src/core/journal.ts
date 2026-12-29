@@ -35,7 +35,13 @@ export class Journal {
     try {
       fs.mkdirSync(path.dirname(this.cfg.logFile), { recursive: true });
       this.rotateIfNeeded();
-      fs.appendFileSync(this.cfg.logFile, `${JSON.stringify(full)}\n`);
+      fs.appendFileSync(this.cfg.logFile, `${JSON.stringify(full)}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      fs.chmodSync(this.cfg.logFile, 0o600);
+      const rotatedFile = `${this.cfg.logFile}.1`;
+      if (fs.existsSync(rotatedFile)) fs.chmodSync(rotatedFile, 0o600);
     } catch {
       // best effort
     }
@@ -45,7 +51,10 @@ export class Journal {
     try {
       const stat = fs.statSync(this.cfg.logFile);
       if (stat.size >= LOG_ROTATE_BYTES) {
-        fs.renameSync(this.cfg.logFile, `${this.cfg.logFile}.1`);
+        fs.chmodSync(this.cfg.logFile, 0o600);
+        const rotatedFile = `${this.cfg.logFile}.1`;
+        fs.renameSync(this.cfg.logFile, rotatedFile);
+        fs.chmodSync(rotatedFile, 0o600);
       }
     } catch {
       // file does not exist yet

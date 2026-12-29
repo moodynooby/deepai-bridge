@@ -126,17 +126,17 @@ export function extractToolNames(tools?: unknown[]): string[] {
 export function formatToolChoiceInstruction(toolChoice: unknown): string {
   if (!toolChoice) return "";
   if (toolChoice === "none") {
-    return "Do NOT call any caller tools for this response; answer directly in text.";
+    return "No function calls.";
   }
   if (toolChoice === "required") {
-    return "You MUST call at least one of the caller's tools in this response using <tool_call>...</tool_call>.";
+    return "Function call required.";
   }
   if (typeof toolChoice === "object" && toolChoice !== null) {
     const obj = toolChoice as Record<string, unknown>;
     const fn = obj.function as Record<string, unknown> | undefined;
     const name = typeof fn?.name === "string" ? fn.name : typeof obj.name === "string" ? obj.name : "";
     if (name) {
-      return `You MUST call the caller tool named "${name}" using <tool_call>{"name": "${name}", "arguments": {...}}</tool_call>.`;
+      return `Required function: ${name}.`;
     }
   }
   return "";
@@ -176,13 +176,11 @@ export function formatOpenAIMessages(
     const choiceLine = formatToolChoiceInstruction(options?.toolChoice);
     parts.push(
       [
-        "You are answering through an OpenAI-compatible API.",
-        "Do NOT execute local tools yourself.",
-        "If you need to call any of the caller's tools below, emit one or more blocks in this exact format:",
-        '<tool_call>{"name": "<tool_name>", "arguments": {<json_args>}}</tool_call>',
+        "Call a function by emitting this block:",
+        '<tool_call>{"name":"FUNCTION_NAME","arguments":{...}}</tool_call>',
         choiceLine,
         "",
-        `Available caller tools:\n${JSON.stringify(defs)}`,
+        `Functions:\n${JSON.stringify(defs)}`,
       ]
         .filter((l) => l !== "")
         .join("\n"),

@@ -19,6 +19,7 @@ import {
 } from "../src/core/health.ts";
 import { Journal } from "../src/core/journal.ts";
 import { loadUnionModels, resolveModelAlias } from "../src/core/models.ts";
+import { StreamTrace } from "../src/server/shared.ts";
 import {
   ensureProfileMachineId,
   isolatedMachineCommand,
@@ -30,6 +31,20 @@ import { listThreads, setThreadDeleted } from "../src/core/sqlite.ts";
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
+
+describe("StreamTrace", () => {
+  test("records timing and error metadata without retaining streamed text", () => {
+    const trace = new StreamTrace();
+    trace.record({ type: "delta", text: "private response text" });
+    trace.record({ type: "error", error: "socket closed" });
+
+    const snapshot = trace.snapshot();
+    expect(snapshot.events).toHaveLength(2);
+    expect(snapshot.events[0]).toMatchObject({ type: "delta", text_chars: 21 });
+    expect(snapshot.events[1]).toMatchObject({ type: "error", error: "socket closed" });
+    expect(JSON.stringify(snapshot)).not.toContain("private response text");
+  });
+});
 
 describe("IncrementalToolCallParser", () => {
   test("streams prose immediately and emits structured tool call split across chunks", () => {
@@ -68,6 +83,22 @@ describe("IncrementalToolCallParser", () => {
 });
 
 describe("formatOpenAIMessages", () => {
+  test("gives concise function-call guidance without local-tool harness wording", () => {
+    const out = formatOpenAIMessages(
+      [{ role: "user", content: "Check the project." }],
+      {
+        tools: [{ type: "function", function: { name: "lookup", description: "Lookup", parameters: {} } }],
+      },
+    );
+
+    expect(out.text).toContain("Call a function by emitting this block:");
+    expect(out.text).toContain('<tool_call>{"name":"FUNCTION_NAME","arguments":{...}}</tool_call>');
+    expect(out.text).toContain("Functions:");
+    expect(out.text).not.toContain("OpenAI-compatible API");
+    expect(out.text).not.toContain("local tools");
+    expect(out.text).not.toContain("caller's tools");
+  });
+
   test("extracts base64 image attachments and formats tool_choice + response_format", () => {
     const out = formatOpenAIMessages(
       [
@@ -88,7 +119,7 @@ describe("formatOpenAIMessages", () => {
     expect(out.attachments.length).toBe(1);
     expect(out.attachments[0]!.type).toBe("image");
     expect(out.attachments[0]!.mimeType).toBe("image/png");
-    expect(out.text).toContain('MUST call the caller tool named "lookup"');
+    expect(out.text).toContain("Required function: lookup.");
     expect(out.text).toContain("valid JSON object");
     expect(out.toolNames).toEqual(["lookup"]);
   });
@@ -258,6 +289,7 @@ describe("Journal tail & native SQLite", () => {
       expect(seen).toEqual([1, 2, 3, 4, 5]);
       const tailed = j.tail(3);
       expect(tailed.map((e) => e.seq)).toEqual([6, 5, 4]);
+      expect(fs.statSync(cfg.logFile).mode & 0o777).toBe(0o600);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

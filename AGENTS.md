@@ -3,7 +3,7 @@ id: deepai-bridge
 status: active
 last_verified: 2026-12-27
 hosts: ["127.0.0.1:3773", "127.0.0.1:8898", "127.0.0.1:8899"]
-stack: "Rust (tokio, axum, tokio-tungstenite); DeepAI Code orchestration WS v2; systemd user unit; ACP v1 stdio + OpenAI-compatible HTTP"
+stack: "Bun (tokio, axum, tokio-tungstenite); DeepAI Code orchestration WS v2; systemd user unit; ACP v1 stdio + OpenAI-compatible HTTP"
 source_of_truth: projects/deepai-bridge/AGENTS.md
 archive_ref: "projects/deepai-bridge/.archive/"
 ---

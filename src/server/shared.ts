@@ -1,6 +1,7 @@
 import type { RuntimeConfig } from "../core/config.ts";
 import type { FormattedAttachment } from "../core/formatting.ts";
 import {
+  capStr,
   classifyError,
   errorClassToHttpStatus,
   type ErrorClass,
@@ -16,7 +17,60 @@ export interface ServerContext {
   journal: Journal;
 }
 
+const MAX_STREAM_TRACE_EVENTS = 200;
+
+export interface StreamTraceEntry {
+  at_ms: number;
+  type: TurnEvent["type"];
+  text_chars?: number;
+  error?: string;
+  stop_reason?: string;
+}
+
+export class StreamTrace {
+  private readonly startedAt = performance.now();
+  private readonly events: StreamTraceEntry[] = [];
+  private dropped = 0;
+
+  record(event: TurnEvent): void {
+    if (this.events.length >= MAX_STREAM_TRACE_EVENTS) {
+      this.dropped += 1;
+      return;
+    }
+
+    const entry: StreamTraceEntry = {
+      at_ms: Math.round(performance.now() - this.startedAt),
+      type: event.type,
+    };
+    if (typeof event.text === "string") entry.text_chars = event.text.length;
+    if (typeof event.error === "string") entry.error = event.error.slice(0, 512);
+    if (typeof event.stopReason === "string") entry.stop_reason = event.stopReason;
+    this.events.push(entry);
+  }
+
+  snapshot(): { duration_ms: number; events: StreamTraceEntry[]; dropped: number } {
+    return {
+      duration_ms: Math.round(performance.now() - this.startedAt),
+      events: [...this.events],
+      dropped: this.dropped,
+    };
+  }
+}
+
 export const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
+const MAX_LOG_BODY_CHARS = 64 * 1024;
+
+export function bodyLogFields(
+  cfg: RuntimeConfig,
+  requestBody?: string,
+  responseBody?: string,
+): Record<string, string> {
+  if (!cfg.logBodies) return {};
+  return {
+    ...(requestBody !== undefined ? { req_body: capStr(requestBody, MAX_LOG_BODY_CHARS) } : {}),
+    ...(responseBody !== undefined ? { resp_body: capStr(responseBody, MAX_LOG_BODY_CHARS) } : {}),
+  };
+}
 
 export function jsonResponse(data: unknown, status = 200, corsOrigin = "*"): Response {
   return new Response(JSON.stringify(data), {
@@ -41,7 +95,7 @@ export function sseHeaders(corsOrigin: string): Record<string, string> {
 
 export type ParsedJsonBody =
   | { ok: true; rawBody: string; body: Record<string, unknown> }
-  | { ok: false; status: number; type: string; code?: string; message: string };
+  | { ok: false; status: number; type: string; code?: string; message: string; rawBody?: string };
 
 export async function parseJsonBody(
   req: Request,
@@ -66,6 +120,7 @@ export async function parseJsonBody(
       type: "invalid_request_error",
       code: "context_length_exceeded",
       message: `Body exceeds ${Math.round(maxBytes / (1024 * 1024))} MB`,
+      rawBody,
     };
   }
 
@@ -79,6 +134,7 @@ export async function parseJsonBody(
       status: 400,
       type: "invalid_request_error",
       message: `Invalid JSON body: ${msg}`,
+      rawBody,
     };
   }
 }
@@ -107,6 +163,7 @@ export async function startRun(
     attachments: FormattedAttachment[];
     hasTools: boolean;
     toolNames: string[];
+    requestBody?: string;
     signal?: AbortSignal;
     t0: number;
   },
@@ -123,6 +180,7 @@ export async function startRun(
         error: message,
         ms: Date.now() - params.t0,
         status: 503,
+        ...bodyLogFields(ctx.cfg, params.requestBody),
       });
       return {
         ok: false,
@@ -158,6 +216,7 @@ export async function startRun(
       error_class: cls,
       ms: Date.now() - params.t0,
       status,
+      ...bodyLogFields(ctx.cfg, params.requestBody),
     });
     return {
       ok: false,

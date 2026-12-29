@@ -30,6 +30,7 @@ export interface RuntimeConfig {
   maxConcurrencyPerProfile: number;
   strictTools: boolean;
   logBodies: boolean;
+  logStreamEvents: boolean;
   loggingEnabled: boolean;
   modelAliases: Record<string, string>;
   blockedModels: string[];
@@ -48,6 +49,7 @@ export interface MutableConfigPatch {
   maxConcurrencyPerProfile?: number;
   strictTools?: boolean;
   logBodies?: boolean;
+  logStreamEvents?: boolean;
   modelAliases?: Record<string, string>;
   blockedModels?: string[];
   corsOrigin?: string;
@@ -133,6 +135,7 @@ export function loadConfig(): RuntimeConfig {
     maxConcurrencyPerProfile: Math.max(1, envInt("DEEPAI_MAX_CONCURRENCY", 1)),
     strictTools: process.env.BRIDGE_STRICT_TOOLS === "1",
     logBodies: process.env.BRIDGE_LOG_BODIES === "1",
+    logStreamEvents: process.env.BRIDGE_LOG_STREAM_EVENTS === "1",
     loggingEnabled: process.env.BRIDGE_LOG !== "0",
     modelAliases: parseAliasesEnv(),
     blockedModels: envStr("DEEPAI_BLOCKED_MODELS", "gpt-6.2-astra")
@@ -183,6 +186,7 @@ export function applyConfigPatch(cfg: RuntimeConfig, patch: MutableConfigPatch):
   }
   if (typeof patch.strictTools === "boolean") cfg.strictTools = patch.strictTools;
   if (typeof patch.logBodies === "boolean") cfg.logBodies = patch.logBodies;
+  if (typeof patch.logStreamEvents === "boolean") cfg.logStreamEvents = patch.logStreamEvents;
   if (patch.modelAliases && typeof patch.modelAliases === "object") {
     const clean: Record<string, string> = {};
     for (const [k, v] of Object.entries(patch.modelAliases)) {
@@ -210,6 +214,7 @@ export function saveConfigPatch(cfg: RuntimeConfig): void {
     maxConcurrencyPerProfile: cfg.maxConcurrencyPerProfile,
     strictTools: cfg.strictTools,
     logBodies: cfg.logBodies,
+    logStreamEvents: cfg.logStreamEvents,
     modelAliases: cfg.modelAliases,
     blockedModels: cfg.blockedModels,
     corsOrigin: cfg.corsOrigin,
@@ -234,6 +239,7 @@ export function redactConfig(cfg: RuntimeConfig): Record<string, unknown> {
     maxConcurrencyPerProfile: cfg.maxConcurrencyPerProfile,
     strictTools: cfg.strictTools,
     logBodies: cfg.logBodies,
+    logStreamEvents: cfg.logStreamEvents,
     modelAliases: cfg.modelAliases,
     blockedModels: cfg.blockedModels,
     corsOrigin: cfg.corsOrigin,
